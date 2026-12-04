@@ -25,6 +25,12 @@ jobs:
           mkdir stage,dist
           ./benchmarks/window.ps1 -Exe build/Release/VayuPDF.exe -Pdf tests/sample.pdf -Output "$pwd/dist/window.json"
           Get-Content dist/window.json
+          $dep=Get-FileHash deps/pdfium/bin/pdfium.dll
+          $sbom=@{bomFormat='CycloneDX';specVersion='1.5';version=1;components=@(
+              @{type='application';name='VayuPDF';version=$env:GITHUB_SHA},
+              @{type='library';name='PDFium';version='chromium/8193';hashes=@(@{alg='SHA-256';content=$dep.Hash.ToLower()})}
+          )}
+          $sbom | ConvertTo-Json -Depth 8 | Set-Content dist/sbom.cdx.json
           Copy-Item build/Release/VayuPDF.exe,deps/pdfium/bin/pdfium.dll,LICENSE,THIRD_PARTY_NOTICES.md stage
           Copy-Item deps/pdfium/LICENSE stage/PDFium-LICENSE
           Copy-Item deps/pdfium/licenses stage/ -Recurse

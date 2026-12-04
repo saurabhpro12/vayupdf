@@ -39,6 +39,7 @@ public:
     Document(const Document&) = delete;
     Document& operator=(const Document&) = delete;
     ~Document() { FPDF_CloseDocument(document_); }
+    FILE* file() const {return file_.get();}
     FPDF_DOCUMENT get() const { return document_; }
     int pages() const { return FPDF_GetPageCount(document_); }
 };
