@@ -18,6 +18,6 @@ ctest --test-dir build -C Release --output-on-failure
 Use arm64 for the dependency and ARM64 for CMake for native Windows on Arm. The Windows workflow packages the release build as an unsigned portable directory ZIP and a per-user installer.
 
 ## Current limitations
-Parsing and painting currently run synchronously in the UI process with the user's privileges. Use trusted test documents during development. The app opens files read-only and does not execute document actions. The classic PDFium Windows file-access API has a 32-bit unsigned file length; the adapter rejects lengths above 4,294,967,295 bytes before narrowing. Each draw allocates one viewport bitmap capped at 16 million pixels. PDFium's own memory consumption is separate.
+Parsing and painting currently run synchronously in the UI process with the user's privileges. Use trusted test documents during development. The app opens files read-only and does not execute document actions. The classic PDFium Windows file-access API has a 32-bit unsigned file length; the adapter rejects lengths above 4,294,967,295 bytes before narrowing. Visible page regions are rendered into 256-pixel tiles with a shared bounded LRU cache. PDFium's own memory consumption is separate.
 
-Continuous layout, search, selection, settings, sidebar, worker isolation and asynchronous caching remain open. Performance and compatibility targets await measurements. The generated sparse files exercise offset handling and are unsuitable for benchmarking scan decoding.
+Session settings, sidebar, worker isolation and asynchronous rendering remain open. Performance and compatibility targets await measurements. The generated sparse files exercise offset handling and are unsuitable for benchmarking scan decoding.

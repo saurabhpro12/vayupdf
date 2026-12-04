@@ -5,6 +5,10 @@
 #include <shellapi.h>
 #include <commctrl.h>
 #include "prompt.hpp"
+#include "../search/text.hpp"
+#include "../cache/tiles.hpp"
+#include <array>
+#include <windowsx.h>
 #include <algorithm>
 #include <cmath>
 #include <string>
@@ -17,12 +21,30 @@ struct Tab {
     std::unique_ptr<vayu::Document> document;
     int page = 0;
     double zoom = 1;
+    vayu::Bounds bounds{};
+    vayu::Span selection{};
+    int anchor=-1,origin=0,scanned=0;
+    int scroll=0,pan=0,rotation=0;
+    bool continuous=true;
+    struct Visible {int page=-1; vayu::Bounds box{};};
+    std::vector<Visible> visible;
+    std::wstring query;
+    std::vector<vayu::Span> matches;
+    size_t matchIndex=0;
+    bool exact=false;
 };
 std::vector<Tab> tabs;
 size_t active = 0;
 HWND strip{};
+vayu::TileCache cache;
+size_t cacheChoice=0;
+constexpr std::array<unsigned,7> cacheMiB={0,32,64,128,256,512,1024};
+void budget() { MEMORYSTATUSEX m{sizeof(m)}; GlobalMemoryStatusEx(&m);
+    auto available=static_cast<size_t>(m.ullAvailPhys); size_t desired=cacheChoice ? size_t(cacheMiB[cacheChoice])<<20 : std::clamp(available/20,size_t(32)<<20,size_t(256)<<20);
+    cache.limit(std::min(desired,std::max(size_t(4)<<20,available/4)));
+}
 constexpr int tabHeight=28;
-enum Command { Open = 1, Close, NextTab, Previous, Next, Smaller, Larger, Fit, Print, Jump, First, Last, PrevTab };
+enum Command { Open = 1, Close, NextTab, Previous, Next, Smaller, Larger, Fit, Print, Jump, First, Last, PrevTab, Find, NextHit, PrevHit, Copy, SelectText, Case, Continuous, Rotate, CustomZoom, Fullscreen };
 void refresh(HWND window) {
     std::wstring title = L"VayuPDF";
     if (!tabs.empty()) {
@@ -31,6 +53,12 @@ void refresh(HWND window) {
             std::to_wstring(t.document->pages()) + L"  —  VayuPDF";
     }
     TabCtrl_SetCurSel(strip,static_cast<int>(active));
+    if(!tabs.empty() && !tabs[active].query.empty()) {
+        const auto& t=tabs[active];
+        title+=L"  |  "+std::to_wstring(t.matches.size())+L" matches — "+std::to_wstring(t.scanned)+L" pages searched";
+        if(t.matches.size()>=100000) title+=L" (result limit)";
+        else if(t.scanned<t.document->pages()) SetTimer(window,1,10,nullptr);
+    }
     SetWindowTextW(window, title.c_str());
     InvalidateRect(window, nullptr, TRUE);
 }
@@ -66,30 +94,112 @@ void paint(HWND window, HDC dc) {
         DrawTextW(dc,L"Open a PDF with Ctrl+O, or drop one here.",-1,&r,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
         return;
     }
-    const auto& tab = tabs[active];
+    auto& tab = tabs[active];
     int w = r.right, h = r.bottom-tabHeight;
     if (w <= 0 || h <= 0 || static_cast<long long>(w)*h > 16000000) return;
-    using Page = std::unique_ptr<std::remove_pointer_t<FPDF_PAGE>, decltype(&FPDF_ClosePage)>;
-    Page page(FPDF_LoadPage(tab.document->get(),tab.page),FPDF_ClosePage);
-    if (!page) return;
-    double pw = FPDF_GetPageWidthF(page.get()), ph = FPDF_GetPageHeightF(page.get());
-    if (!(pw > 0 && ph > 0 && std::isfinite(pw) && std::isfinite(ph))) return;
-    double scale = std::min(w/pw,h/ph)*tab.zoom;
-    int width = std::max(1,static_cast<int>(pw*scale));
-    int height = std::max(1,static_cast<int>(ph*scale));
-    using Bitmap = std::unique_ptr<std::remove_pointer_t<FPDF_BITMAP>, decltype(&FPDFBitmap_Destroy)>;
-    Bitmap bitmap(FPDFBitmap_Create(w,h,0),FPDFBitmap_Destroy);
-    if (!bitmap) return;
-    FPDFBitmap_FillRect(bitmap.get(),0,0,w,h,0xffdddddd);
-    int x=(w-width)/2, y=(h-height)/2;
-    FPDFBitmap_FillRect(bitmap.get(),x,y,width,height,0xffffffff);
-    FPDF_RenderPageBitmap(bitmap.get(),page.get(),x,y,width,height,0,FPDF_ANNOT);
-    BITMAPINFO info{};
-    info.bmiHeader={sizeof(BITMAPINFOHEADER),w,-h,1,32,BI_RGB};
-    SetDIBitsToDevice(dc,0,tabHeight,w,h,0,0,0,h,FPDFBitmap_GetBuffer(bitmap.get()),&info,DIB_RGB_COLORS);
+    int row=std::max(1,static_cast<int>(h*std::max(1.,tab.zoom)));
+    int offset=tab.continuous?std::clamp(tab.scroll,0,row-1):0;
+    tab.visible.clear();
+    RECT background{0,tabHeight,w,tabHeight+h};
+    FillRect(dc,&background,GetSysColorBrush(COLOR_APPWORKSPACE));
+    budget();
+    for(int pageNo=tab.page,top=tabHeight-offset;top<tabHeight+h && pageNo<tab.document->pages();++pageNo,top+=row) {
+        using Page=std::unique_ptr<std::remove_pointer_t<FPDF_PAGE>,decltype(&FPDF_ClosePage)>;
+        Page page(nullptr,FPDF_ClosePage);
+        FS_SIZEF size{};
+        if(!FPDF_GetPageSizeByIndexF(tab.document->get(),pageNo,&size)) continue;
+        double pw=size.width,ph=size.height;
+        if(tab.rotation%2) std::swap(pw,ph);
+        if(!(pw>0 && ph>0 && std::isfinite(pw) && std::isfinite(ph))) continue;
+        double scale=std::min(w/pw,h/ph)*tab.zoom;
+        int width=std::max(1,static_cast<int>(pw*scale)),height=std::max(1,static_cast<int>(ph*scale));
+        int x=(w-width)/2+std::clamp(tab.pan,-std::max(0,(width-w)/2),std::max(0,(width-w)/2));
+        int y=top+(row-height)/2;
+        vayu::Bounds box{x,y,width,height,tab.rotation};tab.visible.push_back({pageNo,box});
+        constexpr int side=256;
+        for(int ty=std::max(0,tabHeight-y)/side*side;ty<height && y+ty<tabHeight+h;ty+=side) {
+            for(int tx=std::max(0,-x)/side*side;tx<width && x+tx<w;tx+=side) {
+                int tw=std::min(side,width-tx),th=std::min(side,height-ty);
+                vayu::TileKey key{tab.document.get(),pageNo,width,height,tx,ty,tab.rotation};
+                auto pixels=cache.lookup(key);
+                if(!pixels) {
+                    if(!page) page.reset(FPDF_LoadPage(tab.document->get(),pageNo));
+                    if(!page) continue;
+                    std::vector<unsigned char> data(static_cast<size_t>(tw)*th*4,255);
+                    auto bitmap=FPDFBitmap_CreateEx(tw,th,FPDFBitmap_BGRx,data.data(),tw*4);
+                    if(!bitmap) continue;
+                    FPDF_RenderPageBitmap(bitmap,page.get(),-tx,-ty,width,height,tab.rotation,FPDF_ANNOT);
+                    FPDFBitmap_Destroy(bitmap);
+                    cache.put(key,std::move(data)); pixels=cache.lookup(key);
+                }
+                if(!pixels) continue;
+                BITMAPINFO info{};info.bmiHeader={sizeof(BITMAPINFOHEADER),tw,-th,1,32,BI_RGB};
+                SetDIBitsToDevice(dc,x+tx,y+ty,tw,th,0,0,0,th,pixels,&info,DIB_RGB_COLORS);
+            }
+        }
+        bool match=!tab.matches.empty() && tab.matches[tab.matchIndex].page==pageNo;
+        if(match || tab.selection.page==pageNo) {
+            vayu::Text text(*tab.document,pageNo);
+            if(match) text.highlight(dc,box,tab.matches[tab.matchIndex],RGB(220,140,0));
+            if(tab.selection.page==pageNo) text.highlight(dc,box,tab.selection,RGB(30,100,230));
+        }
+        if(!tab.continuous) break;
+    }
 }
 LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
     switch(msg) {
+    case WM_TIMER: {
+        KillTimer(window,1);
+        if(tabs.empty()) return 0;
+        auto& t=tabs[active];
+        if(t.query.empty() || t.scanned>=t.document->pages() || t.matches.size()>=100000) return 0;
+        int page=static_cast<int>((static_cast<long long>(t.origin)+t.scanned)%t.document->pages());
+        vayu::Text text(*t.document,page);
+        auto search=text.text?FPDFText_FindStart(text.text,reinterpret_cast<FPDF_WIDESTRING>(t.query.c_str()),t.exact?FPDF_MATCHCASE:0,0):nullptr;
+        bool first=t.matches.empty();
+        if(search) {
+            while(t.matches.size()<100000 && FPDFText_FindNext(search))
+                t.matches.push_back({page,FPDFText_GetSchResultIndex(search),FPDFText_GetSchCount(search)});
+            FPDFText_FindClose(search);
+        }
+        ++t.scanned; if(first && !t.matches.empty()) t.page=page;
+        refresh(window); return 0;
+    }
+    case WM_LBUTTONDOWN: case WM_LBUTTONUP: {
+        if(tabs.empty() || (msg==WM_LBUTTONUP && GetCapture()!=window)) return 0;
+        auto& t=tabs[active]; int mx=GET_X_LPARAM(lp),my=GET_Y_LPARAM(lp);
+        int i=-1,selected=-1;
+        for(auto& visible:t.visible) {
+            auto b=visible.box;
+            if(mx>=b.x && my>=b.y && mx<b.x+b.w && my<b.y+b.h) {
+                selected=visible.page; vayu::Text text(*t.document,selected); i=text.hit(b,mx,my); break;
+            }
+        }
+        if(msg==WM_LBUTTONDOWN) { t.anchor=i; t.selection={selected,0,0}; if(i>=0) SetCapture(window); }
+        else { ReleaseCapture(); if(t.anchor>=0 && i>=0 && selected==t.selection.page) t.selection={selected,std::min(i,t.anchor),abs(i-t.anchor)+1}; }
+        refresh(window); return 0;
+    }
+    case WM_MOUSEHWHEEL: case WM_MOUSEWHEEL: {
+        if(tabs.empty()) return 0;
+        auto& t=tabs[active]; int delta=GET_WHEEL_DELTA_WPARAM(wp);
+        if(msg==WM_MOUSEHWHEEL || (GET_KEYSTATE_WPARAM(wp)&MK_SHIFT)) t.pan+=delta/2;
+        else if(GET_KEYSTATE_WPARAM(wp)&MK_CONTROL)
+            t.zoom=std::clamp(t.zoom*std::pow(1.25,delta/120.),0.125,8.);
+        else if(t.continuous) {
+            RECT rect{};GetClientRect(window,&rect);
+            int row=std::max(1,static_cast<int>((rect.bottom-tabHeight)*std::max(1.,t.zoom)));
+            auto pos=std::clamp(static_cast<long long>(t.page)*row+t.scroll-delta,0LL,
+                static_cast<long long>(t.document->pages())*row-std::max(1L,rect.bottom-tabHeight));
+            t.page=static_cast<int>(pos/row);t.scroll=static_cast<int>(pos%row);
+        } else t.page=std::clamp(t.page+(delta<0?1:-1),0,t.document->pages()-1);
+        refresh(window);return 0;
+    }
+    case WM_KEYDOWN:
+        if(wp==VK_ESCAPE && !(GetWindowLongPtrW(window,GWL_STYLE)&WS_OVERLAPPEDWINDOW)) { SendMessageW(window,WM_COMMAND,Fullscreen,0);return 0; }
+        if(wp==VK_ESCAPE && !tabs.empty()) {
+            tabs[active].matches.clear(); tabs[active].query.clear(); KillTimer(window,1); refresh(window); return 0;
+        }
+        break;
     case WM_CREATE:
         strip=CreateWindowW(WC_TABCONTROLW,L"",WS_CHILD|WS_VISIBLE|WS_TABSTOP,0,0,0,tabHeight,
             window,nullptr,GetModuleHandleW(nullptr),nullptr);
@@ -104,7 +214,20 @@ LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_SIZE: MoveWindow(strip,0,0,LOWORD(lp),tabHeight,TRUE); return 0;
     case WM_COMMAND: {
         auto cmd=LOWORD(wp);
-        if (cmd==Open) {
+        if(cmd>=100 && cmd<107) {cacheChoice=cmd-100;budget();}
+        else if(cmd==Fullscreen) {
+            static WINDOWPLACEMENT saved{sizeof(saved)};static HMENU oldMenu{};
+            auto style=GetWindowLongPtrW(window,GWL_STYLE);
+            if(style & WS_OVERLAPPEDWINDOW) {
+                oldMenu=GetMenu(window);GetWindowPlacement(window,&saved);MONITORINFO m{sizeof(m)};
+                GetMonitorInfoW(MonitorFromWindow(window,MONITOR_DEFAULTTONEAREST),&m);
+                SetMenu(window,nullptr);SetWindowLongPtrW(window,GWL_STYLE,style & ~WS_OVERLAPPEDWINDOW);
+                SetWindowPos(window,HWND_TOP,m.rcMonitor.left,m.rcMonitor.top,m.rcMonitor.right-m.rcMonitor.left,m.rcMonitor.bottom-m.rcMonitor.top,SWP_FRAMECHANGED);
+            } else {
+                SetWindowLongPtrW(window,GWL_STYLE,style|WS_OVERLAPPEDWINDOW);SetMenu(window,oldMenu);SetWindowPlacement(window,&saved);
+                SetWindowPos(window,nullptr,0,0,0,0,SWP_NOSIZE|SWP_NOMOVE|SWP_NOZORDER|SWP_FRAMECHANGED);
+            }
+        } else if (cmd==Open) {
             std::vector<wchar_t> path(32768);
             OPENFILENAMEW dialog{sizeof(dialog)};
             dialog.hwndOwner=window; dialog.lpstrFile=path.data(); dialog.nMaxFile=static_cast<DWORD>(path.size());
@@ -114,6 +237,39 @@ LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
         } else if(!tabs.empty()) {
             auto& tab=tabs[active];
             switch(cmd) {
+            case Rotate: tab.rotation=(tab.rotation+1)%4;break;
+            case Continuous: tab.continuous=!tab.continuous;tab.scroll=0;break;
+            case CustomZoom: {
+                vayu::Prompt input{L"Zoom (% of fit page)",std::to_wstring(static_cast<int>(tab.zoom*100))};
+                if(vayu::prompt(window,input)) {
+                    wchar_t* end;double n=wcstod(input.value.c_str(),&end);
+                    if(!*end && n>=12.5 && n<=800) tab.zoom=n/100;
+                }
+                break;
+            }
+            case Find: {
+                vayu::Prompt input{L"Find text",tab.query};
+                if(vayu::prompt(window,input)) {
+                    tab.query=input.value; tab.origin=tab.page; tab.scanned=0; tab.matches.clear(); tab.matchIndex=0;
+                }
+                break;
+            }
+            case Case: tab.exact=!tab.exact; tab.scanned=0; tab.matches.clear(); tab.matchIndex=0;
+                CheckMenuItem(GetMenu(window),Case,MF_BYCOMMAND|(tab.exact?MF_CHECKED:MF_UNCHECKED)); break;
+            case NextHit: case PrevHit:
+                if(!tab.matches.empty()) {
+                    auto n=tab.matches.size(); tab.matchIndex=(tab.matchIndex+(cmd==NextHit?1:n-1))%n;
+                    tab.page=tab.matches[tab.matchIndex].page;
+                }
+                break;
+            case SelectText: case Copy: {
+                vayu::Text text(*tab.document,cmd==Copy && tab.selection.page>=0 ? tab.selection.page : tab.page);
+                if(cmd==SelectText && text.text) {
+                    tab.selection={tab.page,0,FPDFText_CountChars(text.text)};
+                    if(!tab.selection.count) MessageBoxW(window,L"No searchable text on this page.",L"VayuPDF",MB_OK);
+                } else if(cmd==Copy && tab.selection.page>=0) text.copy(window,tab.selection);
+                break;
+            }
             case Print: vayu::print(window,*tab.document,tab.name); break;
             case First: tab.page=0; break;
             case Last: tab.page=tab.document->pages()-1; break;
@@ -126,7 +282,7 @@ LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
                 }
                 break;
             }
-            case Close: TabCtrl_DeleteItem(strip,static_cast<int>(active)); tabs.erase(tabs.begin()+active); active=active?active-1:0; break;
+            case Close: cache.forget(tab.document.get());TabCtrl_DeleteItem(strip,static_cast<int>(active)); tabs.erase(tabs.begin()+active); active=active?active-1:0; break;
             case NextTab: active=(active+1)%tabs.size(); break;
             case Previous: tab.page=std::max(0,tab.page-1); break;
             case Next: tab.page=std::min(tab.document->pages()-1,tab.page+1); break;
@@ -164,20 +320,29 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int show) {
     RegisterClassW(&wc);
     HMENU menu=CreateMenu(), file=CreatePopupMenu(), view=CreatePopupMenu();
     AppendMenuW(menu,MF_POPUP,(UINT_PTR)file,L"&File"); AppendMenuW(menu,MF_POPUP,(UINT_PTR)view,L"&View");
+    HMENU edit=CreatePopupMenu(); AppendMenuW(menu,MF_POPUP,(UINT_PTR)edit,L"&Edit");
+    AppendMenuW(edit,0,Find,L"&Find…\tCtrl+F"); AppendMenuW(edit,0,Case,L"Match case");
+    AppendMenuW(edit,0,NextHit,L"Next result\tF3"); AppendMenuW(edit,0,PrevHit,L"Previous result\tShift+F3");
+    AppendMenuW(edit,0,SelectText,L"Select page text\tCtrl+A"); AppendMenuW(edit,0,Copy,L"&Copy\tCtrl+C");
     AppendMenuW(file,0,Open,L"&Open…\tCtrl+O"); AppendMenuW(file,0,Close,L"&Close\tCtrl+W");
     AppendMenuW(file,0,Print,L"&Print…\tCtrl+P");
     AppendMenuW(view,0,NextTab,L"Next &document\tCtrl+Tab"); AppendMenuW(view,0,Previous,L"&Previous page");
+    HMENU limits=CreatePopupMenu();AppendMenuW(view,MF_POPUP,(UINT_PTR)limits,L"Render cache");
+    for(size_t i=0;i<cacheMiB.size();++i) AppendMenuW(limits,0,100+i,i?(std::to_wstring(cacheMiB[i])+L" MiB").c_str():L"Automatic");
+    AppendMenuW(view,0,Continuous,L"Toggle continuous scrolling");AppendMenuW(view,0,Rotate,L"Rotate clockwise");
+    AppendMenuW(view,0,CustomZoom,L"Custom zoom…");AppendMenuW(view,0,Fullscreen,L"Full screen\tF11");
     AppendMenuW(view,0,Jump,L"&Go to page…\tCtrl+G");
     AppendMenuW(view,0,Next,L"&Next page"); AppendMenuW(view,0,Smaller,L"Zoom &out");
     AppendMenuW(view,0,Larger,L"Zoom &in"); AppendMenuW(view,0,Fit,L"&Fit page");
-    HWND window=CreateWindowW(wc.lpszClassName,L"VayuPDF",WS_OVERLAPPEDWINDOW,CW_USEDEFAULT,CW_USEDEFAULT,
+    HWND window=CreateWindowW(wc.lpszClassName,L"VayuPDF",WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN,CW_USEDEFAULT,CW_USEDEFAULT,
         960,720,nullptr,menu,instance,nullptr);
     if (!window) { FPDF_DestroyLibrary(); return 1; }
     DragAcceptFiles(window,TRUE);
     int argc=0; auto args=CommandLineToArgvW(GetCommandLineW(),&argc);
     for(int i=1;args && i<argc;++i) open(window,args[i]);
     LocalFree(args); ShowWindow(window,show);
-    ACCEL keys[]={{FVIRTKEY,VK_HOME,First},{FVIRTKEY,VK_END,Last},{FCONTROL|FSHIFT|FVIRTKEY,VK_TAB,PrevTab},{FCONTROL|FVIRTKEY,'G',Jump},{FCONTROL|FVIRTKEY,'P',Print},{FCONTROL|FVIRTKEY,'O',Open},{FCONTROL|FVIRTKEY,'W',Close},{FCONTROL|FVIRTKEY,VK_TAB,NextTab},
+    ACCEL keys[]={{FVIRTKEY,VK_F11,Fullscreen},{FCONTROL|FVIRTKEY,'F',Find},{FSHIFT|FVIRTKEY,VK_F3,PrevHit},{FVIRTKEY,VK_F3,NextHit},
+        {FCONTROL|FVIRTKEY,'A',SelectText},{FCONTROL|FVIRTKEY,'C',Copy},{FVIRTKEY,VK_HOME,First},{FVIRTKEY,VK_END,Last},{FCONTROL|FSHIFT|FVIRTKEY,VK_TAB,PrevTab},{FCONTROL|FVIRTKEY,'G',Jump},{FCONTROL|FVIRTKEY,'P',Print},{FCONTROL|FVIRTKEY,'O',Open},{FCONTROL|FVIRTKEY,'W',Close},{FCONTROL|FVIRTKEY,VK_TAB,NextTab},
         {FVIRTKEY,VK_NEXT,Next},{FVIRTKEY,VK_PRIOR,Previous},{FCONTROL|FVIRTKEY,VK_OEM_PLUS,Larger},{FCONTROL|FVIRTKEY,VK_OEM_MINUS,Smaller}};
     auto accelerators=CreateAcceleratorTableW(keys,sizeof(keys)/sizeof(*keys));
     MSG msg{};
