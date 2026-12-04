@@ -7,6 +7,7 @@
 #include "prompt.hpp"
 #include "../search/text.hpp"
 #include "../cache/tiles.hpp"
+#include "../rendering/worker.hpp"
 #include <array>
 #include <windowsx.h>
 #include <algorithm>
@@ -32,6 +33,9 @@ struct Tab {
     std::vector<vayu::Span> matches;
     size_t matchIndex=0;
     bool exact=false;
+    std::unique_ptr<vayu::Worker> worker;
+    std::filesystem::path source;
+    bool restarted=false;
 };
 std::vector<Tab> tabs;
 size_t active = 0;
@@ -65,8 +69,10 @@ void refresh(HWND window) {
 void open(HWND window, const std::filesystem::path& path) {
     try {
         std::unique_ptr<vayu::Document> doc;
+        bool protectedFile=false;
         try { doc=std::make_unique<vayu::Document>(path); }
         catch(const vayu::PasswordRequired&) {
+            protectedFile=true;
             while(!doc) {
                 vayu::Prompt password{L"Enter document password",{}};
                 if(!vayu::prompt(window,password,true)) return;
@@ -82,6 +88,8 @@ void open(HWND window, const std::filesystem::path& path) {
         if (!doc->pages()) throw std::runtime_error("The document has no pages.");
         tabs.push_back({path.filename().wstring(), std::move(doc)});
         active = tabs.size() - 1;
+        tabs.back().source=path;
+        if(!protectedFile) tabs.back().worker=std::make_unique<vayu::Worker>(path);
         TCITEMW item{}; item.mask=TCIF_TEXT; item.pszText=tabs.back().name.data();
         TabCtrl_InsertItem(strip,static_cast<int>(active),&item);
         refresh(window);
@@ -96,13 +104,20 @@ void paint(HWND window, HDC dc) {
     }
     auto& tab = tabs[active];
     int w = r.right, h = r.bottom-tabHeight;
-    if (w <= 0 || h <= 0 || static_cast<long long>(w)*h > 16000000) return;
+    if (w <= 0 || h <= 0) return;
     int row=std::max(1,static_cast<int>(h*std::max(1.,tab.zoom)));
     int offset=tab.continuous?std::clamp(tab.scroll,0,row-1):0;
     tab.visible.clear();
     RECT background{0,tabHeight,w,tabHeight+h};
     FillRect(dc,&background,GetSysColorBrush(COLOR_APPWORKSPACE));
     budget();
+    if(tab.worker && !tab.worker->live()) {
+        if(!tab.restarted) {tab.restarted=true;tab.worker=std::make_unique<vayu::Worker>(tab.source);}
+        if(!tab.worker->live()) {
+            DrawTextW(dc,L"Rendering worker stopped. Reopen the document to retry.",-1,&background,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+            return;
+        }
+    }
     for(int pageNo=tab.page,top=tabHeight-offset;top<tabHeight+h && pageNo<tab.document->pages();++pageNo,top+=row) {
         using Page=std::unique_ptr<std::remove_pointer_t<FPDF_PAGE>,decltype(&FPDF_ClosePage)>;
         Page page(nullptr,FPDF_ClosePage);
@@ -122,6 +137,10 @@ void paint(HWND window, HDC dc) {
                 int tw=std::min(side,width-tx),th=std::min(side,height-ty);
                 vayu::TileKey key{tab.document.get(),pageNo,width,height,tx,ty,tab.rotation};
                 auto pixels=cache.lookup(key);
+                if(!pixels && tab.worker && tab.worker->live()) {
+                    if(!tab.worker->busy()) tab.worker->submit({pageNo,width,height,tx,ty,tab.rotation});
+                    SetTimer(window,2,10,nullptr);continue;
+                }
                 if(!pixels) {
                     if(!page) page.reset(FPDF_LoadPage(tab.document->get(),pageNo));
                     if(!page) continue;
@@ -149,6 +168,15 @@ void paint(HWND window, HDC dc) {
 LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
     switch(msg) {
     case WM_TIMER: {
+        if(wp==2) {
+            KillTimer(window,2);
+            if(tabs.empty()) return 0;
+            auto& t=tabs[active];vayu::TileRequest q{};std::vector<unsigned char> data;
+            if(t.worker && t.worker->collect(q,data)) {
+                cache.put({t.document.get(),q.page,q.width,q.height,q.x,q.y,q.rotation},std::move(data));
+            }
+            InvalidateRect(window,nullptr,FALSE);return 0;
+        }
         KillTimer(window,1);
         if(tabs.empty()) return 0;
         auto& t=tabs[active];
@@ -310,6 +338,14 @@ LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
 }
 }
 int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int show) {
+    int count=0;auto workerArgs=CommandLineToArgvW(GetCommandLineW(),&count);
+    if(workerArgs && count==6 && wcscmp(workerArgs[1],L"--tile-worker")==0) {
+        std::array<HANDLE,4> handles{};
+        for(int i=0;i<4;++i) handles[i]=reinterpret_cast<HANDLE>(_wcstoui64(workerArgs[i+2],nullptr,10));
+        LocalFree(workerArgs);
+        return vayu::runTileWorker(handles[0],handles[1],handles[2],handles[3]);
+    }
+    LocalFree(workerArgs);
     SetProcessDPIAware();
     OleInitialize(nullptr);
     INITCOMMONCONTROLSEX controls{sizeof(controls),ICC_TAB_CLASSES}; InitCommonControlsEx(&controls);

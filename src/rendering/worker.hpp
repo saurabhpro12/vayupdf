@@ -1,0 +1,122 @@
+#pragma once
+#include "../pdf/document.hpp"
+#include <array>
+#include <cwchar>
+#include <string>
+#include <utility>
+#include <vector>
+#include <io.h>
+#include <fcntl.h>
+
+namespace vayu {
+class Handle {
+    HANDLE h_=nullptr;
+public:
+    Handle()=default;
+    explicit Handle(HANDLE h):h_(h){}
+    Handle(const Handle&)=delete;
+    Handle& operator=(const Handle&)=delete;
+    Handle(Handle&& other) noexcept:h_(std::exchange(other.h_,nullptr)) {}
+    Handle& operator=(Handle&& other) noexcept { std::swap(h_,other.h_);return *this; }
+    ~Handle(){if(h_ && h_!=INVALID_HANDLE_VALUE) CloseHandle(h_);}
+    HANDLE get() const {return h_;}
+};
+struct TileRequest { int page,width,height,x,y,rotation; };
+struct TilePacket {
+    TileRequest request;
+    int valid;
+    unsigned char pixels[256*256*4];
+};
+class Mapping {
+    TilePacket* ptr_;
+public:
+    explicit Mapping(HANDLE section):ptr_(static_cast<TilePacket*>(MapViewOfFile(section,FILE_MAP_ALL_ACCESS,0,0,sizeof(TilePacket)))){}
+    Mapping(const Mapping&)=delete;
+    ~Mapping(){if(ptr_) UnmapViewOfFile(ptr_);}
+    TilePacket* get() const{return ptr_;}
+};
+inline bool validRequest(const TileRequest& q,int pages) {
+    return q.page>=0 && q.page<pages && q.width>0 && q.width<=1000000 && q.height>0 && q.height<=1000000 &&
+        q.x>=0 && q.x<q.width && q.y>=0 && q.y<q.height && q.rotation>=0 && q.rotation<4;
+}
+inline int runTileWorker(HANDLE file,HANDLE section,HANDLE incoming,HANDLE outgoing) {
+    Handle mappingHandle(section),in(incoming),out(outgoing);
+    Mapping mapping(section);
+    if(!mapping.get()) return 2;
+    int fd=_open_osfhandle(reinterpret_cast<intptr_t>(file),_O_RDONLY|_O_BINARY);
+    if(fd<0) return 2;
+    FILE* stream=_fdopen(fd,"rb");
+    if(!stream){_close(fd);return 2;}
+    FPDF_InitLibrary();
+    int code=0;
+    try {
+        Document doc(stream,nullptr);
+        int previous=-1;
+        using Page=std::unique_ptr<std::remove_pointer_t<FPDF_PAGE>,decltype(&FPDF_ClosePage)>;
+        Page page(nullptr,FPDF_ClosePage);
+        while(WaitForSingleObject(incoming,INFINITE)==WAIT_OBJECT_0) {
+            auto packet=mapping.get();auto q=packet->request;packet->valid=0;
+            if(validRequest(q,doc.pages())) {
+                if(previous!=q.page || !page) {page.reset(FPDF_LoadPage(doc.get(),q.page));previous=q.page;}
+                int w=std::min(256,q.width-q.x),h=std::min(256,q.height-q.y);
+                auto bitmap=FPDFBitmap_CreateEx(w,h,FPDFBitmap_BGRx,packet->pixels,w*4);
+                if(bitmap) {
+                    FPDFBitmap_FillRect(bitmap,0,0,w,h,0xffffffff);
+                    if(page) {FPDF_RenderPageBitmap(bitmap,page.get(),-q.x,-q.y,q.width,q.height,q.rotation,FPDF_ANNOT);packet->valid=1;}
+                    FPDFBitmap_Destroy(bitmap);
+                }
+            }
+            if(!SetEvent(outgoing)) break;
+        }
+    } catch(...) {code=3;}
+    FPDF_DestroyLibrary();return code;
+}
+class Worker {
+    SECURITY_ATTRIBUTES inheritable_{sizeof(SECURITY_ATTRIBUTES),nullptr,TRUE};
+    Handle section_{CreateFileMappingW(INVALID_HANDLE_VALUE,&inheritable_,PAGE_READWRITE,0,sizeof(TilePacket),nullptr)};
+    Handle in_{CreateEventW(&inheritable_,FALSE,FALSE,nullptr)},out_{CreateEventW(&inheritable_,FALSE,FALSE,nullptr)};
+    Mapping mapping_{section_.get()};
+    Handle job_{CreateJobObjectW(nullptr,nullptr)},process_;
+    bool busy_=false;
+    TileRequest request_{};
+public:
+    Worker(const std::filesystem::path& path) {
+        Handle file(CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ,&inheritable_,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr));
+        if(file.get()==INVALID_HANDLE_VALUE || !mapping_.get() || !in_.get() || !out_.get() || !job_.get()) return;
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limit{};
+        limit.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE|JOB_OBJECT_LIMIT_ACTIVE_PROCESS|JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+        limit.BasicLimitInformation.ActiveProcessLimit=1;limit.ProcessMemoryLimit=size_t(512)<<20;
+        if(!SetInformationJobObject(job_.get(),JobObjectExtendedLimitInformation,&limit,sizeof(limit))) return;
+        std::vector<wchar_t> exe(32768);
+        if(!GetModuleFileNameW(nullptr,exe.data(),static_cast<DWORD>(exe.size()))) return;
+        std::wstring command=L"\""+std::wstring(exe.data())+L"\" --tile-worker";
+        std::array<HANDLE,4> inherited{file.get(),section_.get(),in_.get(),out_.get()};
+        for(auto h:inherited) command+=L" "+std::to_wstring(reinterpret_cast<uintptr_t>(h));
+        SIZE_T bytes=0;InitializeProcThreadAttributeList(nullptr,1,0,&bytes);
+        std::vector<unsigned char> storage(bytes);
+        STARTUPINFOEXW si{};si.StartupInfo.cb=sizeof(si);
+        si.lpAttributeList=reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storage.data());
+        if(!InitializeProcThreadAttributeList(si.lpAttributeList,1,0,&bytes)) return;
+        PROCESS_INFORMATION pi{};
+        bool launched=UpdateProcThreadAttribute(si.lpAttributeList,0,PROC_THREAD_ATTRIBUTE_HANDLE_LIST,inherited.data(),sizeof(inherited),nullptr,nullptr) &&
+            CreateProcessW(exe.data(),command.data(),nullptr,nullptr,TRUE,EXTENDED_STARTUPINFO_PRESENT|CREATE_SUSPENDED,nullptr,nullptr,&si.StartupInfo,&pi);
+        DeleteProcThreadAttributeList(si.lpAttributeList);
+        if(!launched) return;
+        Handle thread(pi.hThread);process_=Handle(pi.hProcess);
+        if(!AssignProcessToJobObject(job_.get(),pi.hProcess) || ResumeThread(pi.hThread)==DWORD(-1)) TerminateProcess(pi.hProcess,1);
+    }
+    bool live() const {return process_.get() && WaitForSingleObject(process_.get(),0)==WAIT_TIMEOUT;}
+    bool busy() const{return busy_;}
+    void submit(TileRequest q) {
+        if(busy_ || !live()) return;
+        request_=q;mapping_.get()->request=q;mapping_.get()->valid=0;busy_=SetEvent(in_.get())!=FALSE;
+    }
+    bool collect(TileRequest& q,std::vector<unsigned char>& data) {
+        if(!busy_ || WaitForSingleObject(out_.get(),0)!=WAIT_OBJECT_0) return false;
+        busy_=false;q=request_;
+        if(!mapping_.get()->valid) return false;
+        auto size=static_cast<size_t>(std::min(256,q.width-q.x))*std::min(256,q.height-q.y)*4;
+        data.assign(mapping_.get()->pixels,mapping_.get()->pixels+size);return true;
+    }
+};
+}

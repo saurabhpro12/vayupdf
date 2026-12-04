@@ -24,7 +24,8 @@ public:
         return _wfopen_s(&file,path.c_str(),L"rb")==0 ? file : nullptr;
     }
     explicit Document(const std::filesystem::path& path, const char* password = nullptr)
-        : file_(openReadOnly(path)) {
+        : Document(openReadOnly(path),password) {}
+    Document(FILE* file,const char* password) : file_(file) {
         if (!file_ || _fseeki64(file_.get(), 0, SEEK_END)) throw std::runtime_error("Cannot read file.");
         const auto length = _ftelli64(file_.get());
         if (length <= 0) throw std::runtime_error("Empty or unreadable file.");
