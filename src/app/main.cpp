@@ -11,6 +11,8 @@
 #include "../rendering/worker.hpp"
 #include <array>
 #include <windowsx.h>
+#include <cmath>
+#include "../ui/sidebar.hpp"
 #include <algorithm>
 #include <cmath>
 #include <string>
@@ -40,6 +42,7 @@ struct Tab {
 };
 std::vector<Tab> tabs;
 size_t active = 0;
+vayu::Sidebar sidebar;
 HWND strip{}; HMENU history{};
 vayu::TileCache cache;
 size_t cacheChoice=0;
@@ -73,7 +76,7 @@ void budget() { MEMORYSTATUSEX m{sizeof(m)}; GlobalMemoryStatusEx(&m);
     cache.limit(std::min(desired,std::max(size_t(4)<<20,available/4)));
 }
 constexpr int tabHeight=28;
-enum Command { Open = 1, Close, NextTab, Previous, Next, Smaller, Larger, Fit, Print, Jump, First, Last, PrevTab, Find, NextHit, PrevHit, Copy, SelectText, Case, Continuous, Rotate, CustomZoom, Fullscreen, Restore, Remember, ClearHistory };
+enum Command { Open = 1, Close, NextTab, Previous, Next, Smaller, Larger, Fit, Print, Jump, First, Last, PrevTab, Find, NextHit, PrevHit, Copy, SelectText, Case, Continuous, Rotate, CustomZoom, Fullscreen, Restore, Remember, ClearHistory, SidebarView };
 void refresh(HWND window) {
     std::wstring title = L"VayuPDF";
     if (!tabs.empty()) {
@@ -81,6 +84,7 @@ void refresh(HWND window) {
         title = t.name + L"  •  " + std::to_wstring(t.page + 1) + L" / " +
             std::to_wstring(t.document->pages()) + L"  —  VayuPDF";
     }
+    sidebar.document(tabs.empty()?nullptr:tabs[active].document.get(),tabs.empty()?0:tabs[active].page);
     TabCtrl_SetCurSel(strip,static_cast<int>(active));
     if(!tabs.empty() && !tabs[active].query.empty()) {
         const auto& t=tabs[active];
@@ -131,12 +135,13 @@ void paint(HWND window, HDC dc) {
         return;
     }
     auto& tab = tabs[active];
-    int w = r.right, h = r.bottom-tabHeight;
+    int left=sidebar.inset();
+    int w = r.right-left, h = r.bottom-tabHeight;
     if (w <= 0 || h <= 0) return;
     int row=std::max(1,static_cast<int>(h*std::max(1.,tab.zoom)));
     int offset=tab.continuous?std::clamp(tab.scroll,0,row-1):0;
     tab.visible.clear();
-    RECT background{0,tabHeight,w,tabHeight+h};
+    RECT background{left,tabHeight,left+w,tabHeight+h};
     FillRect(dc,&background,GetSysColorBrush(COLOR_APPWORKSPACE));
     budget();
     if(tab.worker && !tab.worker->live()) {
@@ -156,12 +161,12 @@ void paint(HWND window, HDC dc) {
         if(!(pw>0 && ph>0 && std::isfinite(pw) && std::isfinite(ph))) continue;
         double scale=std::min(w/pw,h/ph)*tab.zoom;
         int width=std::max(1,static_cast<int>(pw*scale)),height=std::max(1,static_cast<int>(ph*scale));
-        int x=(w-width)/2+std::clamp(tab.pan,-std::max(0,(width-w)/2),std::max(0,(width-w)/2));
+        int x=left+(w-width)/2+std::clamp(tab.pan,-std::max(0,(width-w)/2),std::max(0,(width-w)/2));
         int y=top+(row-height)/2;
         vayu::Bounds box{x,y,width,height,tab.rotation};tab.visible.push_back({pageNo,box});
         constexpr int side=256;
         for(int ty=std::max(0,tabHeight-y)/side*side;ty<height && y+ty<tabHeight+h;ty+=side) {
-            for(int tx=std::max(0,-x)/side*side;tx<width && x+tx<w;tx+=side) {
+            for(int tx=std::max(0,left-x)/side*side;tx<width && x+tx<left+w;tx+=side) {
                 int tw=std::min(side,width-tx),th=std::min(side,height-ty);
                 vayu::TileKey key{tab.document.get(),pageNo,width,height,tx,ty,tab.rotation};
                 auto pixels=cache.lookup(key);
@@ -262,21 +267,32 @@ LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
             for(size_t i=0;i<recent.size();++i) AppendMenuW(history,0,200+i,recent[i].first.c_str());
         }
         return 0;
+    case WM_MEASUREITEM: if(wp==vayu::Sidebar::pageId) {reinterpret_cast<MEASUREITEMSTRUCT*>(lp)->itemHeight=98;return TRUE;}break;
+    case WM_DRAWITEM: if(wp==vayu::Sidebar::pageId) {sidebar.draw(*reinterpret_cast<DRAWITEMSTRUCT*>(lp));return TRUE;}break;
     case WM_CREATE:
+        sidebar.create(window);
         strip=CreateWindowW(WC_TABCONTROLW,L"",WS_CHILD|WS_VISIBLE|WS_TABSTOP,0,0,0,tabHeight,
             window,nullptr,GetModuleHandleW(nullptr),nullptr);
         SendMessageW(strip,WM_SETFONT,(WPARAM)GetStockObject(DEFAULT_GUI_FONT),TRUE);
         return 0;
-    case WM_NOTIFY:
+    case WM_NOTIFY: {
+        int target=sidebar.notify(reinterpret_cast<NMHDR*>(lp));
+        if(!tabs.empty() && target>=0 && target<tabs[active].document->pages()) {tabs[active].page=target;tabs[active].scroll=0;refresh(window);}
         if(reinterpret_cast<NMHDR*>(lp)->hwndFrom==strip && reinterpret_cast<NMHDR*>(lp)->code==TCN_SELCHANGE) {
             int selected=TabCtrl_GetCurSel(strip);
             if(selected>=0) { active=selected; refresh(window); }
         }
         return 0;
-    case WM_SIZE: MoveWindow(strip,0,0,LOWORD(lp),tabHeight,TRUE); return 0;
+    }
+    case WM_SIZE: sidebar.resize(tabHeight,HIWORD(lp));MoveWindow(strip,0,0,LOWORD(lp),tabHeight,TRUE); return 0;
     case WM_COMMAND: {
         auto cmd=LOWORD(wp);
-        if(cmd>=200 && cmd<200+recent.size()) {auto path=recent[cmd-200].first;open(window,path);}
+        if(cmd==SidebarView || (cmd==vayu::Sidebar::comboId && HIWORD(wp)==CBN_SELCHANGE)) {
+            if(cmd==SidebarView) sidebar.toggle();else sidebar.selectView();
+            RECT r{};GetClientRect(window,&r);sidebar.resize(tabHeight,r.bottom);refresh(window);
+        } else if(cmd==vayu::Sidebar::pageId && HIWORD(wp)==LBN_SELCHANGE && !tabs.empty()) {
+            int n=sidebar.selected();if(n>=0){tabs[active].page=n;tabs[active].scroll=0;refresh(window);}
+        } else if(cmd>=200 && cmd<200+recent.size()) {auto path=recent[cmd-200].first;open(window,path);}
         else if(cmd==Restore || cmd==Remember || cmd==ClearHistory) {
             if(cmd==Restore) restoreSession=!restoreSession;
             if(cmd==Remember) rememberPosition=!rememberPosition;
@@ -352,7 +368,7 @@ LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
                 }
                 break;
             }
-            case Close: recordPosition(tab);cache.forget(tab.document.get());TabCtrl_DeleteItem(strip,static_cast<int>(active)); tabs.erase(tabs.begin()+active); active=active?active-1:0; break;
+            case Close: sidebar.document(nullptr,0);recordPosition(tab);cache.forget(tab.document.get());TabCtrl_DeleteItem(strip,static_cast<int>(active)); tabs.erase(tabs.begin()+active); active=active?active-1:0; break;
             case NextTab: active=(active+1)%tabs.size(); break;
             case Previous: tab.page=std::max(0,tab.page-1); break;
             case Next: tab.page=std::min(tab.document->pages()-1,tab.page+1); break;
@@ -390,7 +406,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int show) {
     LocalFree(workerArgs);
     SetProcessDPIAware();
     OleInitialize(nullptr);
-    INITCOMMONCONTROLSEX controls{sizeof(controls),ICC_TAB_CLASSES}; InitCommonControlsEx(&controls);
+    INITCOMMONCONTROLSEX controls{sizeof(controls),ICC_TAB_CLASSES|ICC_TREEVIEW_CLASSES}; InitCommonControlsEx(&controls);
     FPDF_InitLibrary();
     WNDCLASSW wc{}; wc.hInstance=instance; wc.lpfnWndProc=procedure; wc.lpszClassName=L"VayuPdfWindow";
     wc.hCursor=LoadCursorW(nullptr,IDC_ARROW); wc.hbrBackground=GetSysColorBrush(COLOR_WINDOW);
@@ -420,6 +436,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int show) {
     AppendMenuW(view,0,NextTab,L"Next &document\tCtrl+Tab"); AppendMenuW(view,0,Previous,L"&Previous page");
     HMENU limits=CreatePopupMenu();AppendMenuW(view,MF_POPUP,(UINT_PTR)limits,L"Render cache");
     for(size_t i=0;i<cacheMiB.size();++i) AppendMenuW(limits,0,100+i,i?(std::to_wstring(cacheMiB[i])+L" MiB").c_str():L"Automatic");
+    AppendMenuW(view,0,SidebarView,L"Show or hide sidebar");
     AppendMenuW(view,0,Continuous,L"Toggle continuous scrolling");AppendMenuW(view,0,Rotate,L"Rotate clockwise");
     AppendMenuW(view,0,CustomZoom,L"Custom zoom…");AppendMenuW(view,0,Fullscreen,L"Full screen\tF11");
     AppendMenuW(view,0,Jump,L"&Go to page…\tCtrl+G");

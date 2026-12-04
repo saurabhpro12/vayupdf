@@ -14,6 +14,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: ./scripts/dependency.ps1 -Arch ${{ matrix.arch }}
+        env:
+          GH_TOKEN: ${{ github.token }}
       - run: python scripts/fixture.py tests/sample.pdf
       - run: cmake -S . -B build -A ${{ matrix.platform }} "-DCMAKE_PREFIX_PATH=$pwd/deps/pdfium"
       - run: cmake --build build --config Release
