@@ -43,7 +43,7 @@ struct Tab {
     bool exact=false;
     std::unique_ptr<vayu::Worker> worker;
     std::filesystem::path source;
-    bool restarted=false;
+    bool restarted=false,encrypted=false,includeInHistory=true;
     ULONGLONG scrollingUntil=0;int direction=1;
     double displayedZoom=1;
 };
@@ -67,6 +67,7 @@ std::unique_ptr<vayu::Preferences> prefs;
 bool restoreSession=false,rememberPosition=true;
 std::vector<std::pair<std::filesystem::path,int>> recent;
 void recordPosition(const Tab& tab) {
+    if(!tab.includeInHistory) return;
     auto i=std::find_if(recent.begin(),recent.end(),[&](const auto& e){return e.first==tab.source;});
     if(i!=recent.end()) recent.erase(i);
     recent.insert(recent.begin(),{tab.source,rememberPosition?tab.page:0});
@@ -129,7 +130,7 @@ void refresh(HWND window) {
 void open(HWND window, const std::filesystem::path& path) {
     try {
         std::unique_ptr<vayu::Document> doc;
-        bool protectedFile=false;
+        bool protectedFile=false;std::unique_ptr<vayu::Worker> unlockedWorker;
         try { doc=std::make_unique<vayu::Document>(path); }
         catch(const vayu::PasswordRequired&) {
             protectedFile=true;
@@ -140,23 +141,32 @@ void open(HWND window, const std::filesystem::path& path) {
                 std::vector<char> utf8(n);
                 WideCharToMultiByte(CP_UTF8,0,password.value.c_str(),-1,utf8.data(),n,nullptr,nullptr);
                 SecureZeroMemory(password.value.data(),password.value.size()*sizeof(wchar_t));
-                try { doc=std::make_unique<vayu::Document>(path,utf8.data()); }
+                try { doc=std::make_unique<vayu::Document>(path,utf8.data()); unlockedWorker=std::make_unique<vayu::Worker>(path,utf8.data()); }
                 catch(const vayu::PasswordRequired&) { MessageBoxW(window,L"Incorrect password.",L"VayuPDF",MB_ICONWARNING); }
                 SecureZeroMemory(utf8.data(),utf8.size());
             }
         }
         if (!doc->pages()) throw std::runtime_error("The document has no pages.");
-        tabs.push_back({path.filename().wstring(), std::move(doc)});
+        tabs.emplace_back();tabs.back().name=path.filename().wstring();tabs.back().document=std::move(doc);
         active = tabs.size() - 1;
         tabs.back().source=path;tabs.back().continuous=defaultLayout!=1;tabs.back().facing=defaultLayout==2;tabs.back().sizing=defaultSizing;
         if(rememberPosition) for(auto& entry:recent) if(entry.first==path)
             tabs.back().page=std::clamp(entry.second,0,tabs.back().document->pages()-1);
         recordPosition(tabs.back());
-        if(!protectedFile) tabs.back().worker=std::make_unique<vayu::Worker>(path);
+        tabs.back().encrypted=protectedFile;
+        tabs.back().worker=protectedFile?std::move(unlockedWorker):std::make_unique<vayu::Worker>(path);
         TCITEMW item{}; item.mask=TCIF_TEXT; item.pszText=tabs.back().name.data();
         TabCtrl_InsertItem(strip,static_cast<int>(active),&item);
         refresh(window);
     } catch (const std::exception& e) { MessageBoxA(window, e.what(), "Open PDF", MB_ICONERROR); }
+}
+void printSeparately(HWND owner,const std::filesystem::path& path) {
+    std::vector<wchar_t> exe(32768);
+    if(!GetModuleFileNameW(nullptr,exe.data(),static_cast<DWORD>(exe.size())))return;
+    std::wstring params=L"--print-file \""+path.wstring()+L"\"";
+    SHELLEXECUTEINFOW launch{sizeof(launch)};launch.hwnd=owner;launch.lpFile=exe.data();
+    launch.lpParameters=params.c_str();launch.nShow=SW_SHOWNORMAL;launch.fMask=SEE_MASK_NOASYNC;
+    if(!ShellExecuteExW(&launch))MessageBoxW(owner,L"Could not start the print dialog.",L"VayuPDF",MB_ICONERROR);
 }
 void paint(HWND window, HDC dc) {
     RECT r{};
@@ -178,7 +188,7 @@ void paint(HWND window, HDC dc) {
     FillRect(dc,&background,canvas);DeleteObject(canvas);
     budget();
     if(tab.worker && !tab.worker->live()) {
-        if(!tab.restarted) {tab.restarted=true;tab.worker=std::make_unique<vayu::Worker>(tab.source);}
+        if(!tab.restarted && !tab.encrypted) {tab.restarted=true;tab.worker=std::make_unique<vayu::Worker>(tab.source);}
         if(!tab.worker->live()) {
             DrawTextW(dc,L"Rendering worker stopped. Reopen the document to retry.",-1,&background,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
             return;
@@ -278,7 +288,7 @@ void paint(HWND window, HDC dc) {
     auto statusText=L"Page "+std::to_wstring(tab.page+1)+L" / "+std::to_wstring(tab.document->pages())+
         L"     "+std::to_wstring(static_cast<long long>(std::min(1e8,tab.displayedZoom*100)))+L"%";
     SendMessageW(status,SB_SETTEXTW,0,reinterpret_cast<LPARAM>(statusText.c_str()));
-    if(!missingTile) SetPropW(window,L"VayuPDF.ViewportReady",reinterpret_cast<HANDLE>(1));
+    if(!missingTile && !tab.visible.empty()) SetPropW(window,L"VayuPDF.ViewportReady",reinterpret_cast<HANDLE>(1));
 }
 LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
     switch(msg) {
@@ -479,7 +489,7 @@ LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
         else if(cmd==Restore || cmd==Remember || cmd==ClearHistory) {
             if(cmd==Restore) restoreSession=!restoreSession;
             if(cmd==Remember) rememberPosition=!rememberPosition;
-            if(cmd==ClearHistory) recent.clear();
+            if(cmd==ClearHistory) {recent.clear();for(auto& tab:tabs)tab.includeInHistory=false;saveSettings();}
             CheckMenuItem(GetMenu(window),Restore,MF_BYCOMMAND|(restoreSession?MF_CHECKED:MF_UNCHECKED));
             CheckMenuItem(GetMenu(window),Remember,MF_BYCOMMAND|(rememberPosition?MF_CHECKED:MF_UNCHECKED));
         }
@@ -548,7 +558,7 @@ LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
                 } else if(cmd==Copy && tab.selection.page>=0) text.copy(window,tab.selection);
                 break;
             }
-            case Print: vayu::print(window,*tab.document,tab.name); break;
+            case Print: printSeparately(window,tab.source); break;
             case First: tab.page=0; break;
             case Last: tab.page=tab.document->pages()-1; break;
             case PrevTab: active=(active+tabs.size()-1)%tabs.size(); break;
@@ -584,7 +594,7 @@ LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_PRINTCLIENT: if(wp) paint(window,reinterpret_cast<HDC>(wp));return 0;
     case WM_PAINT: { PAINTSTRUCT ps{}; auto dc=BeginPaint(window,&ps); paint(window,dc); EndPaint(window,&ps); return 0; }
-    case WM_DESTROY: saveSettings();tabs.clear(); PostQuitMessage(0); return 0;
+    case WM_DESTROY: saveSettings();sidebar.document(nullptr,0);tabs.clear(); PostQuitMessage(0); return 0;
     }
     return DefWindowProcW(window,msg,wp,lp);
 }
@@ -655,6 +665,11 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int show) {
     if (!window) { FPDF_DestroyLibrary(); return 1; }
     themeWindow(window);DragAcceptFiles(window,TRUE);
     int argc=0; auto args=CommandLineToArgvW(GetCommandLineW(),&argc);
+    if(args && argc==3 && wcscmp(args[1],L"--print-file")==0) {
+        open(window,args[2]);LocalFree(args);
+        if(!tabs.empty())vayu::print(window,*tabs.front().document,tabs.front().name);
+        prefs.reset();DestroyWindow(window);FPDF_DestroyLibrary();OleUninitialize();return 0;
+    }
     for(int i=1;args && i<argc;++i) open(window,args[i]);
     if(argc==1 && restoreSession) {
         for(int i=0;i<64;++i) {

@@ -27,6 +27,19 @@ int wmain(int argc,wchar_t** argv) {
             FPDFText_FindClose(handle);
             if(matches!=(flags?1:2)) throw std::runtime_error("Search count mismatch");
         }
+        vayu::Document mixed(root/L"mixed.pdf");
+        FS_SIZEF first{},second{};
+        if(mixed.pages()!=2 || !FPDF_GetPageSizeByIndexF(mixed.get(),0,&first) ||
+            !FPDF_GetPageSizeByIndexF(mixed.get(),1,&second) || first.width!=256 || second.height!=200)
+            throw std::runtime_error("Mixed page sizes");
+        auto absolute=std::filesystem::absolute(root).wstring();
+        auto longDir=std::filesystem::path(L"\\\\?\\"+absolute);
+        for(int i=0;i<6;++i)longDir/=std::wstring(48,L'a');
+        std::filesystem::create_directories(longDir);
+        auto longFile=longDir/L"長い文書.pdf";
+        std::filesystem::copy_file(root/L"text.pdf",longFile,std::filesystem::copy_options::overwrite_existing);
+        {vayu::Document longDoc(longFile);if(longDoc.pages()!=1) throw std::runtime_error("Long path");}
+        std::filesystem::remove(longFile);
         vayu::Document scan(root/L"scan.pdf");vayu::Text scanned(scan,0);
         if(!scanned.text || FPDFText_CountChars(scanned.text)!=0) throw std::runtime_error("Scan text mismatch");
         vayu::Document drawing(root/L"drawing.pdf");vayu::Text vector(drawing,0);

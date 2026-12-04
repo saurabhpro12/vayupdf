@@ -60,6 +60,8 @@ def generate(dest):
     encrypted[3]=stream(rc4(objkey,text))
     encrypted.append(f"<< /Filter /Standard /V 1 /R 2 /O <{owner.hex()}> /U <{user.hex()}> /P -4 >>".encode())
     write(dest/"protected.pdf",encrypted,f"/Encrypt 6 0 R /ID [<{ident.hex()}> <{ident.hex()}>]".encode())
+    write(dest/"mixed.pdf",[catalog,b"<< /Type /Pages /Count 2 /Kids [3 0 R 6 0 R] >>",
+          base[2],base[3],font,page(b"<< /Font << /F 5 0 R >> >>",b"400 200")])
     image=bytes((x//8+y//8)%2*255 for y in range(256) for x in range(256))
     write(dest/"scan.pdf",[catalog,pages,page(b"<< /XObject << /Scan 5 0 R >> >>"),
          stream(b"q 256 0 0 256 0 0 cm /Scan Do Q"),stream(zlib.compress(image),

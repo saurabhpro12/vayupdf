@@ -32,6 +32,7 @@ struct TilePacket {
     TileRequest request;
     int valid;
     volatile LONG cancel;
+    char unlock[4097];
     wchar_t query[1025];
     int count;
     struct Match {int start,length;};
@@ -64,7 +65,10 @@ inline int runTileWorker(HANDLE file,HANDLE section,HANDLE incoming,HANDLE outgo
     FPDF_InitLibrary();
     int code=0;
     try {
-        Document doc(stream,nullptr);
+        auto packet=mapping.get();
+        packet->unlock[4096]=0;
+        Document doc(stream,packet->unlock[0]?packet->unlock:nullptr);
+        SecureZeroMemory(packet->unlock,sizeof(packet->unlock));
         int previous=-1;
         using Page=std::unique_ptr<std::remove_pointer_t<FPDF_PAGE>,decltype(&FPDF_ClosePage)>;
         Page page(nullptr,FPDF_ClosePage);
@@ -98,7 +102,7 @@ inline int runTileWorker(HANDLE file,HANDLE section,HANDLE incoming,HANDLE outgo
             }
             if(!SetEvent(outgoing)) break;
         }
-    } catch(...) {code=3;}
+    } catch(...) {SecureZeroMemory(mapping.get()->unlock,sizeof(mapping.get()->unlock));code=3;}
     FPDF_DestroyLibrary();return code;
 }
 inline bool lowerIntegrity(HANDLE process) {
@@ -121,9 +125,10 @@ class Worker {
     bool busy_=false;
     TileRequest request_{};
 public:
-    Worker(const std::filesystem::path& path) {
+    Worker(const std::filesystem::path& path,const char* password=nullptr) {
         Handle file(CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ,&inheritable_,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr));
         if(file.get()==INVALID_HANDLE_VALUE || !mapping_.get() || !in_.get() || !out_.get() || !job_.get()) return;
+        if(password && strcpy_s(mapping_.get()->unlock,password)!=0) return;
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION limit{};
         limit.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE|JOB_OBJECT_LIMIT_ACTIVE_PROCESS|JOB_OBJECT_LIMIT_PROCESS_MEMORY;
         limit.BasicLimitInformation.ActiveProcessLimit=1;limit.ProcessMemoryLimit=size_t(512)<<20;
@@ -146,6 +151,7 @@ public:
         Handle thread(pi.hThread);process_=Handle(pi.hProcess);
         if(!lowerIntegrity(pi.hProcess) || !AssignProcessToJobObject(job_.get(),pi.hProcess) || ResumeThread(pi.hThread)==DWORD(-1)) TerminateProcess(pi.hProcess,1);
     }
+    ~Worker() { if(job_.get()) TerminateJobObject(job_.get(),0);if(mapping_.get()) SecureZeroMemory(mapping_.get()->unlock,sizeof(mapping_.get()->unlock)); }
     bool live() const {return process_.get() && WaitForSingleObject(process_.get(),0)==WAIT_TIMEOUT;}
     bool busy() const{return busy_;}
     void cancel() {if(busy_) InterlockedExchange(&mapping_.get()->cancel,1);}
