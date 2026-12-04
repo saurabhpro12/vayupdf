@@ -9,6 +9,7 @@ public class FrameProbe {
     [DllImport("user32.dll")] public static extern IntPtr GetDC(IntPtr window);
     [DllImport("user32.dll")] public static extern int ReleaseDC(IntPtr window,IntPtr dc);
     [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr window,out Rect r);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern IntPtr GetProp(IntPtr window,string key);
     [DllImport("gdi32.dll")] public static extern uint GetPixel(IntPtr dc,int x,int y);
 }
 '@
@@ -22,19 +23,12 @@ try {
     } until ($p.MainWindowHandle -and $p.MainWindowTitle.Contains(' / '))
     $windowMs=$clock.Elapsed.TotalMilliseconds
     $p.WaitForInputIdle(60000) | Out-Null
-    $firstPixelMs=$null
-    if ((Split-Path $Pdf -Leaf) -eq 'sample.pdf') {
-        $rect=New-Object FrameProbe+Rect
-        $null=[FrameProbe]::GetClientRect($p.MainWindowHandle,[ref]$rect)
-        $dc=[FrameProbe]::GetDC($p.MainWindowHandle)
-        try {
-            do {
-                $pixel=[FrameProbe]::GetPixel($dc,[int]($rect.right/2),[int]($rect.bottom/2))
-                if ($pixel -eq 0) { $firstPixelMs=$clock.Elapsed.TotalMilliseconds; break }
-                Start-Sleep -Milliseconds 10
-            } until ($clock.Elapsed.TotalSeconds -gt 8)
-        } finally { $null=[FrameProbe]::ReleaseDC($p.MainWindowHandle,$dc) }
-    }
+    do {
+        if([FrameProbe]::GetProp($p.MainWindowHandle,'VayuPDF.ViewportReady') -ne [IntPtr]::Zero){break}
+        Start-Sleep -Milliseconds 5
+        if($clock.Elapsed.TotalSeconds -gt 30){throw 'The first complete viewport did not render'}
+    } while($true)
+    $firstViewportMs=$clock.Elapsed.TotalMilliseconds
     $workerIds=@(Get-CimInstance Win32_Process -Filter "ParentProcessId = $($p.Id)" | Where-Object Name -eq 'VayuPDF.exe' | ForEach-Object ProcessId)
     $totalSamples=@()
     $samples=1..20 | ForEach-Object { $p.Refresh(); $total=$p.WorkingSet64
@@ -69,7 +63,7 @@ public class WindowCapture {
         documentBytes=(Get-Item $Pdf).Length
         executableBytes=(Get-Item $Exe).Length
         windowWithPageCountMs=$windowMs
-        firstObservedBlackPixelMs=$firstPixelMs
+        firstCompleteViewportMs=$firstViewportMs
         meanCombinedWorkingSetBytes=($totalSamples | Measure-Object -Average).Average
         maxSampledCombinedWorkingSetBytes=($totalSamples | Measure-Object -Maximum).Maximum
         meanWorkingSetBytes=($samples | Measure-Object -Average).Average

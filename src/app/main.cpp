@@ -45,6 +45,7 @@ struct Tab {
     std::filesystem::path source;
     bool restarted=false;
     ULONGLONG scrollingUntil=0;int direction=1;
+    double displayedZoom=1;
 };
 std::vector<Tab> tabs;
 size_t active = 0;
@@ -102,6 +103,7 @@ HWND toolbar{},pageEntry{},status{};
 bool resizingSidebar=false;
 enum Command { Open = 1, Close, NextTab, Previous, Next, Smaller, Larger, Fit, Print, Jump, First, Last, PrevTab, Find, NextHit, PrevHit, Copy, SelectText, Case, Continuous, Facing, Rotate, CustomZoom, Fullscreen, Restore, Remember, ClearHistory, SidebarView, FitWidth, Actual, Properties, Defaults, NormalColour, Sepia, Invert, Balanced, LowMemory, Performance, AutomaticTheme, LightTheme, DarkTheme, Hardware };
 void refresh(HWND window) {
+    RemovePropW(window,L"VayuPDF.ViewportReady");
     std::wstring title = L"VayuPDF";
     if (!tabs.empty()) {
         const auto& t = tabs[active];
@@ -182,6 +184,7 @@ void paint(HWND window, HDC dc) {
             return;
         }
     }
+    bool missingTile=false;
     bool rapid=GetTickCount64()<tab.scrollingUntil;
     int firstPage=tab.page-tab.page%columns;
     for(int pageNo=firstPage,top=tabHeight-offset;top<tabHeight+h && pageNo<tab.document->pages();
@@ -196,6 +199,7 @@ void paint(HWND window, HDC dc) {
         double fit=std::min(columnWidth/pw,h/ph);
         double nominal=tab.sizing==1?columnWidth/pw:(tab.sizing==2?GetDpiForWindow(window)/72.:fit);
         double scale=std::min(nominal*tab.zoom,1000000./std::max(pw,ph));
+        if(pageNo==tab.page) tab.displayedZoom=scale*72/GetDpiForWindow(window);
         int width=std::max(1,static_cast<int>(pw*scale)),height=std::max(1,static_cast<int>(ph*scale));
         if(!tab.facing) row=std::max(h,height);
         int x=left+(pageNo%columns)*columnWidth+(columnWidth-width)/2+
@@ -220,6 +224,7 @@ void paint(HWND window, HDC dc) {
                 vayu::TileKey key{tab.document.get(),pageNo,width,height,tx,ty,tab.rotation};
                 auto pixels=cache.lookup(key);
                 if(!pixels && tab.worker && tab.worker->live()) {
+                    missingTile=true;
                     if(!rapid && !tab.worker->busy()) tab.worker->submit({pageNo,width,height,tx,ty,tab.rotation});
                     SetTimer(window,2,10,nullptr);continue;
                 }
@@ -270,6 +275,10 @@ void paint(HWND window, HDC dc) {
             }
         }
     }
+    auto statusText=L"Page "+std::to_wstring(tab.page+1)+L" / "+std::to_wstring(tab.document->pages())+
+        L"     "+std::to_wstring(static_cast<long long>(std::min(1e8,tab.displayedZoom*100)))+L"%";
+    SendMessageW(status,SB_SETTEXTW,0,reinterpret_cast<LPARAM>(statusText.c_str()));
+    if(!missingTile) SetPropW(window,L"VayuPDF.ViewportReady",reinterpret_cast<HANDLE>(1));
 }
 LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
     switch(msg) {
@@ -358,8 +367,14 @@ LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
         if(t.worker && !t.worker->searching())t.worker->cancel();
         t.scrollingUntil=GetTickCount64()+100;t.direction=delta<0?1:-1;
         if(msg==WM_MOUSEHWHEEL || (GET_KEYSTATE_WPARAM(wp)&MK_SHIFT)) t.pan+=delta/2;
-        else if(GET_KEYSTATE_WPARAM(wp)&MK_CONTROL)
-            t.zoom=std::clamp(t.zoom*std::pow(1.25,delta/120.),0.125,8.);
+        else if(GET_KEYSTATE_WPARAM(wp)&MK_CONTROL) {
+            POINT point{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};ScreenToClient(window,&point);
+            double previous=t.zoom;t.zoom=std::clamp(t.zoom*std::pow(1.25,delta/120.),0.125,8.);
+            double ratio=t.zoom/previous;RECT rect{};GetClientRect(window,&rect);
+            double center=(sidebar.inset()+rect.right)*0.5;
+            t.pan=std::clamp(static_cast<int>((t.pan+center-point.x)*ratio+point.x-center),-1000000,1000000);
+            t.scroll=std::clamp(static_cast<int>((t.scroll+point.y-tabHeight)*ratio-point.y+tabHeight),0,1000000);
+        }
         else if(t.continuous) {
             RECT rect{};GetClientRect(window,&rect);
             int h=std::max(1L,rect.bottom-tabHeight-22),cols=t.facing?2:1;
@@ -490,6 +505,7 @@ LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
             if(GetOpenFileNameW(&dialog)) open(window,path.data());
         } else if(!tabs.empty()) {
             auto& tab=tabs[active];
+            int oldPage=tab.page;
             switch(cmd) {
             case Properties: {
                 LARGE_INTEGER size{};GetFileSizeEx(reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(tab.document->file()))),&size);
@@ -502,10 +518,10 @@ LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
             case Continuous: tab.continuous=!tab.continuous;tab.facing=false;defaultLayout=tab.continuous?0:1;tab.scroll=0;break;
             case Facing: tab.facing=!tab.facing;tab.continuous=true;defaultLayout=tab.facing?2:0;tab.scroll=0;break;
             case CustomZoom: {
-                vayu::Prompt input{L"Zoom (% of fit page)",std::to_wstring(static_cast<int>(tab.zoom*100))};
+                vayu::Prompt input{L"Zoom percentage",std::to_wstring(static_cast<int>(std::min(800.,tab.displayedZoom*100)))};
                 if(vayu::prompt(window,input)) {
                     wchar_t* end;double n=wcstod(input.value.c_str(),&end);
-                    if(!*end && n>=12.5 && n<=800) tab.zoom=n/100;
+                    if(!*end && n>=12.5 && n<=800) {tab.sizing=2;tab.zoom=n/100;tab.scroll=0;}
                 }
                 break;
             }
@@ -552,6 +568,7 @@ LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
             case Larger: tab.zoom=std::min(8.0,tab.zoom*1.25); break;
             case Fit: defaultSizing=tab.sizing=0;tab.scroll=0;tab.zoom=1; break;
             }
+            if(cmd!=Close && !tabs.empty() && tabs[active].page!=oldPage) tabs[active].scroll=0;
             refresh(window);
         }
         return 0;
@@ -565,6 +582,7 @@ LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
         }
         DragFinish(drop); return 0;
     }
+    case WM_PRINTCLIENT: if(wp) paint(window,reinterpret_cast<HDC>(wp));return 0;
     case WM_PAINT: { PAINTSTRUCT ps{}; auto dc=BeginPaint(window,&ps); paint(window,dc); EndPaint(window,&ps); return 0; }
     case WM_DESTROY: saveSettings();tabs.clear(); PostQuitMessage(0); return 0;
     }

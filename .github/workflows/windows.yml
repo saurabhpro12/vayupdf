@@ -24,6 +24,14 @@ jobs:
           mkdir stage,dist
           ./benchmarks/window.ps1 -Exe build/Release/VayuPDF.exe -Pdf tests/sample.pdf -Output "$pwd/dist/window.json"
           Get-Content dist/window.json
+          python scripts/fixture.py build/large.pdf --padding-mib 500 --pages 10000
+          foreach ($case in 'large','text','scan','drawing') {
+            $doc=if($case -eq 'large'){'build/large.pdf'}else{"build/corpus/$case.pdf"}
+            $result=& build/Release/document_benchmark.exe $doc
+            if($LASTEXITCODE){throw "Benchmark failed for $case"}
+            Write-Host "$case $result"
+            $result | Set-Content "dist/benchmark-$case.json"
+          }
           $dep=Get-FileHash deps/pdfium/bin/pdfium.dll
           $sbom=@{bomFormat='CycloneDX';specVersion='1.5';version=1;components=@(
               @{type='application';name='VayuPDF';version=$env:GITHUB_SHA},
