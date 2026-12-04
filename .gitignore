@@ -1,0 +1,7 @@
+/build/
+/dist/
+/stage/
+/deps/
+/pdfium.tgz
+/tests/*.pdf
+__pycache__/

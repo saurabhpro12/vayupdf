@@ -1,0 +1,37 @@
+name: Windows
+on: [push, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: windows-2022, arch: x64, platform: x64, label: x64}
+          - {runner: windows-11-arm, arch: arm64, platform: ARM64, label: ARM64}
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: ./scripts/dependency.ps1 -Arch ${{ matrix.arch }}
+      - run: python scripts/fixture.py tests/sample.pdf
+      - run: cmake -S . -B build -A ${{ matrix.platform }} "-DCMAKE_PREFIX_PATH=$pwd/deps/pdfium"
+      - run: cmake --build build --config Release
+      - run: ctest --test-dir build -C Release --output-on-failure
+      - shell: pwsh
+        run: |
+          mkdir stage,dist
+          Copy-Item build/Release/VayuPDF.exe,deps/pdfium/bin/pdfium.dll,LICENSE,THIRD_PARTY_NOTICES.md stage
+          Copy-Item deps/pdfium/LICENSE stage/PDFium-LICENSE
+          Copy-Item deps/pdfium/licenses stage/ -Recurse
+          Compress-Archive stage/* dist/VayuPDF-Portable-${{ matrix.label }}.zip
+          $iscc=(Get-Command iscc -ErrorAction SilentlyContinue).Source
+          if (!$iscc) { $iscc="${env:ProgramFiles(x86)}/Inno Setup 6/ISCC.exe" }
+          & $iscc /DArch=${{ matrix.label }} installer/reader.iss
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Get-ChildItem dist -File | Get-FileHash | ForEach-Object { "$($_.Hash)  $(Split-Path $_.Path -Leaf)" } | Set-Content SHA256SUMS
+          Move-Item SHA256SUMS dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VayuPDF-${{ matrix.label }}
+          path: dist/

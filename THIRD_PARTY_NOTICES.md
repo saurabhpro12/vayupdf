@@ -1,0 +1,1 @@
+PDFium is distributed under a BSD-style licence with component-specific notices. The packaging workflow includes the licence and notices from the non-V8 bblanchon/pdfium-binaries distribution alongside the DLL. The MIT licence covers VayuPDF's original code.

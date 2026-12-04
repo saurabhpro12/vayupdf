@@ -1,0 +1,39 @@
+#pragma once
+#include <windows.h>
+#include <fpdfview.h>
+#include <limits>
+#include <memory>
+#include <stdexcept>
+#include <filesystem>
+#include <cstdio>
+
+namespace vayu {
+struct CloseFile { void operator()(FILE* file) const noexcept { fclose(file); } };
+class Document {
+    std::unique_ptr<FILE, CloseFile> file_;
+    FPDF_FILEACCESS access_{};
+    FPDF_DOCUMENT document_{};
+    static int read(void* context, unsigned long offset, unsigned char* buffer, unsigned long count) {
+        auto file = static_cast<FILE*>(context);
+        return _fseeki64(file, offset, SEEK_SET) == 0 && fread(buffer, 1, count, file) == count;
+    }
+public:
+    explicit Document(const std::filesystem::path& path, const char* password = nullptr)
+        : file_(_wfopen(path.c_str(), L"rb")) {
+        if (!file_ || _fseeki64(file_.get(), 0, SEEK_END)) throw std::runtime_error("Cannot read file.");
+        const auto length = _ftelli64(file_.get());
+        if (length <= 0) throw std::runtime_error("Empty or unreadable file.");
+        if (length > (std::numeric_limits<unsigned long>::max)())
+            throw std::runtime_error("File exceeds the Windows PDFium random-access API limit.");
+        access_ = {static_cast<unsigned long>(length), read, file_.get()};
+        document_ = FPDF_LoadCustomDocument(&access_, password);
+        if (!document_) throw std::runtime_error(FPDF_GetLastError() == FPDF_ERR_PASSWORD ?
+            "Password required or incorrect." : "PDFium could not open this document.");
+    }
+    Document(const Document&) = delete;
+    Document& operator=(const Document&) = delete;
+    ~Document() { FPDF_CloseDocument(document_); }
+    FPDF_DOCUMENT get() const { return document_; }
+    int pages() const { return FPDF_GetPageCount(document_); }
+};
+}
