@@ -21,6 +21,8 @@ jobs:
       - shell: pwsh
         run: |
           mkdir stage,dist
+          ./benchmarks/window.ps1 -Exe build/Release/VayuPDF.exe -Pdf tests/sample.pdf -Output "$pwd/dist/window.json"
+          Get-Content dist/window.json
           Copy-Item build/Release/VayuPDF.exe,deps/pdfium/bin/pdfium.dll,LICENSE,THIRD_PARTY_NOTICES.md stage
           Copy-Item deps/pdfium/LICENSE stage/PDFium-LICENSE
           Copy-Item deps/pdfium/licenses stage/ -Recurse
@@ -29,6 +31,7 @@ jobs:
           if (!$iscc) { $iscc="${env:ProgramFiles(x86)}/Inno Setup 6/ISCC.exe" }
           & $iscc /DArch=${{ matrix.label }} installer/reader.iss
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Get-ChildItem dist -File | Select-Object Name,Length | Format-Table
           Get-ChildItem dist -File | Get-FileHash | ForEach-Object { "$($_.Hash)  $(Split-Path $_.Path -Leaf)" } | Set-Content SHA256SUMS
           Move-Item SHA256SUMS dist/
       - uses: actions/upload-artifact@v4

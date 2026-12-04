@@ -1,7 +1,7 @@
 # VayuPDF
 Experimental Win32 and PDFium reader for Windows. Phase 1 is in development.
 
-Use File → Open, drop local files on the window, or pass paths on the command line. Ctrl+Tab cycles through documents. Page Up and Page Down change pages. The View menu provides fit and zoom controls.
+Use File → Open, drop local files on the window, or pass paths on the command line. Ctrl+Tab cycles through documents. Page Up and Page Down change pages. The View menu provides fit and zoom controls. Ctrl+G jumps to a page. Ctrl+P opens the Windows print dialog with range selection. Protected files prompt for a password.
 
 ## Build
 In a Visual Studio 2022 C++ development shell with CMake and Python installed:
@@ -20,4 +20,4 @@ Use arm64 for the dependency and ARM64 for CMake for native Windows on Arm. The 
 ## Current limitations
 Parsing and painting currently run synchronously in the UI process with the user's privileges. Use trusted test documents during development. The app opens files read-only and does not execute document actions. The classic PDFium Windows file-access API has a 32-bit unsigned file length; the adapter rejects lengths above 4,294,967,295 bytes before narrowing. Each draw allocates one viewport bitmap capped at 16 million pixels. PDFium's own memory consumption is separate.
 
-Continuous layout, visual tab strip, search, selection, printing, password entry, settings, sidebar, worker isolation and asynchronous caching remain open. Performance and compatibility targets await measurements. The generated sparse files exercise offset handling and are unsuitable for benchmarking scan decoding.
+Continuous layout, search, selection, settings, sidebar, worker isolation and asynchronous caching remain open. Performance and compatibility targets await measurements. The generated sparse files exercise offset handling and are unsuitable for benchmarking scan decoding.

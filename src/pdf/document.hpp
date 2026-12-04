@@ -8,6 +8,7 @@
 #include <cstdio>
 
 namespace vayu {
+struct PasswordRequired : std::runtime_error { PasswordRequired():std::runtime_error("Password required or incorrect.") {} };
 struct CloseFile { void operator()(FILE* file) const noexcept { fclose(file); } };
 class Document {
     std::unique_ptr<FILE, CloseFile> file_;
@@ -31,8 +32,8 @@ public:
             throw std::runtime_error("File exceeds the Windows PDFium random-access API limit.");
         access_ = {static_cast<unsigned long>(length), read, file_.get()};
         document_ = FPDF_LoadCustomDocument(&access_, password);
-        if (!document_) throw std::runtime_error(FPDF_GetLastError() == FPDF_ERR_PASSWORD ?
-            "Password required or incorrect." : "PDFium could not open this document.");
+        if (!document_ && FPDF_GetLastError()==FPDF_ERR_PASSWORD) throw PasswordRequired{};
+        if (!document_) throw std::runtime_error("PDFium could not open this document.");
     }
     Document(const Document&) = delete;
     Document& operator=(const Document&) = delete;
