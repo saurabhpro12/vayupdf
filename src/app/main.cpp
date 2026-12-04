@@ -30,7 +30,7 @@ struct Tab {
     vayu::Span selection{};
     int anchor=-1,origin=0,scanned=0;
     int scroll=0,pan=0,rotation=0;
-    bool continuous=true;
+    bool continuous=true,facing=false;
     int sizing=0;
     struct Visible {int page=-1; vayu::Bounds box{};};
     std::vector<Visible> visible;
@@ -48,7 +48,7 @@ vayu::Sidebar sidebar;
 HWND strip{}; HMENU history{};
 vayu::TileCache cache;
 size_t cacheChoice=0;
-int performanceMode=0;
+int performanceMode=0,docColour=0,defaultLayout=0,defaultSizing=0;
 std::unique_ptr<vayu::Preferences> prefs;
 bool restoreSession=false,rememberPosition=true;
 std::vector<std::pair<std::filesystem::path,int>> recent;
@@ -63,6 +63,9 @@ void saveSettings() {
     if(!prefs || !prefs->start()) return;
     bool ok=true;
     auto put=[&](const wchar_t* section,const wchar_t* key,const std::wstring& value){if(!prefs->put(section,key,value))ok=false;};
+    put(L"Reader",L"Colour",std::to_wstring(docColour));
+    put(L"Reader",L"Layout",std::to_wstring(defaultLayout));
+    put(L"Reader",L"Sizing",std::to_wstring(defaultSizing));
     put(L"Reader",L"Performance",std::to_wstring(performanceMode));
     put(L"Reader",L"Cache",std::to_wstring(cacheChoice));put(L"Reader",L"Restore",std::to_wstring(restoreSession));
     put(L"Reader",L"Position",std::to_wstring(rememberPosition));
@@ -82,8 +85,7 @@ void budget() { MEMORYSTATUSEX m{sizeof(m)}; GlobalMemoryStatusEx(&m);
 int tabHeight=58;
 HWND toolbar{},pageEntry{},status{};
 bool resizingSidebar=false;
-int docColour=0;
-enum Command { Open = 1, Close, NextTab, Previous, Next, Smaller, Larger, Fit, Print, Jump, First, Last, PrevTab, Find, NextHit, PrevHit, Copy, SelectText, Case, Continuous, Rotate, CustomZoom, Fullscreen, Restore, Remember, ClearHistory, SidebarView, FitWidth, Actual, Properties, Defaults, NormalColour, Sepia, Invert, Balanced, LowMemory, Performance };
+enum Command { Open = 1, Close, NextTab, Previous, Next, Smaller, Larger, Fit, Print, Jump, First, Last, PrevTab, Find, NextHit, PrevHit, Copy, SelectText, Case, Continuous, Facing, Rotate, CustomZoom, Fullscreen, Restore, Remember, ClearHistory, SidebarView, FitWidth, Actual, Properties, Defaults, NormalColour, Sepia, Invert, Balanced, LowMemory, Performance };
 void refresh(HWND window) {
     std::wstring title = L"VayuPDF";
     if (!tabs.empty()) {
@@ -128,7 +130,7 @@ void open(HWND window, const std::filesystem::path& path) {
         if (!doc->pages()) throw std::runtime_error("The document has no pages.");
         tabs.push_back({path.filename().wstring(), std::move(doc)});
         active = tabs.size() - 1;
-        tabs.back().source=path;
+        tabs.back().source=path;tabs.back().continuous=defaultLayout!=1;tabs.back().facing=defaultLayout==2;tabs.back().sizing=defaultSizing;
         if(rememberPosition) for(auto& entry:recent) if(entry.first==path)
             tabs.back().page=std::clamp(entry.second,0,tabs.back().document->pages()-1);
         recordPosition(tabs.back());
@@ -147,10 +149,11 @@ void paint(HWND window, HDC dc) {
     }
     auto& tab = tabs[active];
     int left=sidebar.inset();
-    int w = r.right-left, h = r.bottom-tabHeight;
+    int w = r.right-left, h = r.bottom-tabHeight-22;
     if (w <= 0 || h <= 0) return;
     int row=std::max(1,static_cast<int>(h*std::max(1.,tab.zoom)));
-    int offset=tab.continuous?std::clamp(tab.scroll,0,row-1):0;
+    int columns=tab.facing?2:1;int columnWidth=std::max(1,w/columns);
+    int offset=std::max(0,tab.scroll);
     tab.visible.clear();
     RECT background{left,tabHeight,left+w,tabHeight+h};
     FillRect(dc,&background,GetSysColorBrush(COLOR_APPWORKSPACE));
@@ -162,7 +165,9 @@ void paint(HWND window, HDC dc) {
             return;
         }
     }
-    for(int pageNo=tab.page,top=tabHeight-offset;top<tabHeight+h && pageNo<tab.document->pages();++pageNo,top+=row) {
+    int firstPage=tab.page-tab.page%columns;
+    for(int pageNo=firstPage,top=tabHeight-offset;top<tabHeight+h && pageNo<tab.document->pages();
+        ++pageNo,top+=(pageNo%columns==0?row:0)) {
         using Page=std::unique_ptr<std::remove_pointer_t<FPDF_PAGE>,decltype(&FPDF_ClosePage)>;
         Page page(nullptr,FPDF_ClosePage);
         FS_SIZEF size{};
@@ -170,11 +175,13 @@ void paint(HWND window, HDC dc) {
         double pw=size.width,ph=size.height;
         if(tab.rotation%2) std::swap(pw,ph);
         if(!(pw>0 && ph>0 && std::isfinite(pw) && std::isfinite(ph))) continue;
-        double fit=std::min(w/pw,h/ph);
-        double nominal=tab.sizing==1?w/pw:(tab.sizing==2?GetDpiForWindow(window)/72.:fit);
+        double fit=std::min(columnWidth/pw,h/ph);
+        double nominal=tab.sizing==1?columnWidth/pw:(tab.sizing==2?GetDpiForWindow(window)/72.:fit);
         double scale=std::min(nominal*tab.zoom,1000000./std::max(pw,ph));
         int width=std::max(1,static_cast<int>(pw*scale)),height=std::max(1,static_cast<int>(ph*scale));
-        int x=left+(w-width)/2+std::clamp(tab.pan,-std::max(0,(width-w)/2),std::max(0,(width-w)/2));
+        if(!tab.facing) row=std::max(h,height);
+        int x=left+(pageNo%columns)*columnWidth+(columnWidth-width)/2+
+            std::clamp(tab.pan,-std::max(0,(width-columnWidth)/2),std::max(0,(width-columnWidth)/2));
         int y=top+(row-height)/2;
         vayu::Bounds box{x,y,width,height,tab.rotation};tab.visible.push_back({pageNo,box});
         constexpr int side=256;
@@ -218,7 +225,7 @@ void paint(HWND window, HDC dc) {
             if(match) text.highlight(dc,box,tab.matches[tab.matchIndex],RGB(220,140,0));
             if(tab.selection.page==pageNo) text.highlight(dc,box,tab.selection,RGB(30,100,230));
         }
-        if(!tab.continuous) break;
+        if(!tab.continuous && (pageNo+1)%columns==0) break;
     }
 }
 LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
@@ -281,10 +288,23 @@ LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
             t.zoom=std::clamp(t.zoom*std::pow(1.25,delta/120.),0.125,8.);
         else if(t.continuous) {
             RECT rect{};GetClientRect(window,&rect);
-            int row=std::max(1,static_cast<int>((rect.bottom-tabHeight)*std::max(1.,t.zoom)));
-            auto pos=std::clamp(static_cast<long long>(t.page)*row+t.scroll-delta,0LL,
-                static_cast<long long>(t.document->pages())*row-std::max(1L,rect.bottom-tabHeight));
-            t.page=static_cast<int>(pos/row);t.scroll=static_cast<int>(pos%row);
+            int h=std::max(1L,rect.bottom-tabHeight-22),cols=t.facing?2:1;
+            auto rowHeight=[&](int page) {
+                FS_SIZEF size{};
+                if(!FPDF_GetPageSizeByIndexF(t.document->get(),page,&size)) return h;
+                double pw=size.width,ph=size.height;if(t.rotation%2)std::swap(pw,ph);
+                if(!(pw>0 && ph>0 && std::isfinite(pw) && std::isfinite(ph))) return h;
+                double w=std::max(1L,rect.right-sidebar.inset())/double(cols);
+                double scale=t.sizing==1?w/pw:t.sizing==2?GetDpiForWindow(window)/72.:std::min(w/pw,h/ph);
+                return t.facing?std::max(h,int(h*t.zoom)):std::max(h,int(std::min(1000000.,ph*scale*t.zoom)));
+            };
+            t.scroll-=delta;
+            int page=t.page-t.page%cols;
+            while(t.scroll<0 && page>=cols){page-=cols;t.scroll+=rowHeight(page);}
+            while(t.scroll>=rowHeight(page) && page+cols<t.document->pages()) {t.scroll-=rowHeight(page);page+=cols;}
+            t.scroll=std::max(0,t.scroll);
+            if(page+cols>=t.document->pages()) t.scroll=std::min(t.scroll,rowHeight(page)-h);
+            t.page=page;
         } else t.page=std::clamp(t.page+(delta<0?1:-1),0,t.document->pages()-1);
         refresh(window);return 0;
     }
@@ -344,6 +364,7 @@ LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_COMMAND: {
         auto cmd=LOWORD(wp);
+        if(pageEntry && reinterpret_cast<HWND>(lp)==pageEntry) return 0;
         if(cmd==Defaults) ShellExecuteW(window,L"open",L"ms-settings:defaultapps",nullptr,nullptr,SW_SHOWNORMAL);
         else if(cmd>=NormalColour && cmd<=Invert) {docColour=cmd-NormalColour;refresh(window);}
         else if(cmd>=Balanced && cmd<=Performance) {performanceMode=cmd-Balanced;budget();}
@@ -388,10 +409,11 @@ LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
                 auto details=tab.source.wstring()+L"\n\nPages: "+std::to_wstring(tab.document->pages())+L"\nBytes: "+std::to_wstring(size.QuadPart);
                 MessageBoxW(window,details.c_str(),L"Document properties",MB_OK);break;
             }
-            case FitWidth:tab.sizing=1;tab.zoom=1;tab.scroll=0;break;
-            case Actual:tab.sizing=2;tab.zoom=1;tab.scroll=0;break;
+            case FitWidth:defaultSizing=tab.sizing=1;tab.zoom=1;tab.scroll=0;break;
+            case Actual:defaultSizing=tab.sizing=2;tab.zoom=1;tab.scroll=0;break;
             case Rotate: tab.rotation=(tab.rotation+1)%4;break;
-            case Continuous: tab.continuous=!tab.continuous;tab.scroll=0;break;
+            case Continuous: tab.continuous=!tab.continuous;tab.facing=false;defaultLayout=tab.continuous?0:1;tab.scroll=0;break;
+            case Facing: tab.facing=!tab.facing;tab.continuous=true;defaultLayout=tab.facing?2:0;tab.scroll=0;break;
             case CustomZoom: {
                 vayu::Prompt input{L"Zoom (% of fit page)",std::to_wstring(static_cast<int>(tab.zoom*100))};
                 if(vayu::prompt(window,input)) {
@@ -441,7 +463,7 @@ LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
             case Next: tab.page=std::min(tab.document->pages()-1,tab.page+1); break;
             case Smaller: tab.zoom=std::max(0.125,tab.zoom/1.25); break;
             case Larger: tab.zoom=std::min(8.0,tab.zoom*1.25); break;
-            case Fit: tab.sizing=0;tab.scroll=0;tab.zoom=1; break;
+            case Fit: defaultSizing=tab.sizing=0;tab.scroll=0;tab.zoom=1; break;
             }
             refresh(window);
         }
@@ -481,6 +503,9 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int show) {
     RegisterClassW(&wc);
     prefs=std::make_unique<vayu::Preferences>();
     cacheChoice=std::clamp(prefs->number(L"Reader",L"Cache",0),0,6);
+    docColour=std::clamp(prefs->number(L"Reader",L"Colour",0),0,2);
+    defaultLayout=std::clamp(prefs->number(L"Reader",L"Layout",0),0,2);
+    defaultSizing=std::clamp(prefs->number(L"Reader",L"Sizing",0),0,2);
     performanceMode=std::clamp(prefs->number(L"Reader",L"Performance",0),0,2);
     restoreSession=prefs->number(L"Reader",L"Restore",0)!=0;
     rememberPosition=prefs->number(L"Reader",L"Position",1)!=0;
@@ -511,7 +536,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int show) {
     AppendMenuW(modes,0,Balanced,L"Balanced");AppendMenuW(modes,0,LowMemory,L"Low memory");AppendMenuW(modes,0,Performance,L"Performance");
     AppendMenuW(view,0,Actual,L"Actual size");AppendMenuW(view,0,FitWidth,L"Fit width");
     AppendMenuW(view,0,SidebarView,L"Show or hide sidebar");
-    AppendMenuW(view,0,Continuous,L"Toggle continuous scrolling");AppendMenuW(view,0,Rotate,L"Rotate clockwise");
+    AppendMenuW(view,0,Continuous,L"Toggle continuous scrolling");AppendMenuW(view,0,Facing,L"Two-page spread");AppendMenuW(view,0,Rotate,L"Rotate clockwise");
     AppendMenuW(view,0,CustomZoom,L"Custom zoom…");AppendMenuW(view,0,Fullscreen,L"Full screen\tF11");
     AppendMenuW(view,0,Jump,L"&Go to page…\tCtrl+G");
     AppendMenuW(view,0,Next,L"&Next page"); AppendMenuW(view,0,Smaller,L"Zoom &out");

@@ -1,13 +1,11 @@
 param([ValidateSet('x64','arm64')][string]$Arch='x64')
 $ErrorActionPreference='Stop'
-$headers=@{}
-if ($env:GH_TOKEN) { $headers.Authorization="Bearer $env:GH_TOKEN" }
-$release=Invoke-RestMethod -Headers $headers -MaximumRetryCount 3 'https://api.github.com/repos/bblanchon/pdfium-binaries/releases/tags/chromium%2F8193'
-$asset=$release.assets | Where-Object name -eq "pdfium-win-$Arch.tgz"
-if ($asset.digest -notmatch '^sha256:[a-f0-9]{64}$') { throw 'Missing published SHA-256' }
-Write-Host "PDFium $Arch $($asset.digest)"
-Invoke-WebRequest -MaximumRetryCount 3 $asset.browser_download_url -OutFile pdfium.tgz
-if ("sha256:$((Get-FileHash pdfium.tgz).Hash)" -ne $asset.digest) { throw 'PDFium digest mismatch' }
+$hashes=@{
+    x64='7af887b8d1644395b5b2f536c67e58c8901e6cd5d3ae78b6d1aa94e6cb92017f'
+    arm64='dc7a249524db527c22bf31158e9ff02374396ed2da6783d85dae7073e92d198e'
+}
+Invoke-WebRequest -MaximumRetryCount 3 "https://github.com/bblanchon/pdfium-binaries/releases/download/chromium%2F8193/pdfium-win-$Arch.tgz" -OutFile pdfium.tgz
+if ((Get-FileHash pdfium.tgz).Hash -ne $hashes[$Arch]) {throw 'PDFium digest mismatch'}
 New-Item -ItemType Directory -Force deps/pdfium | Out-Null
 tar -xf pdfium.tgz -C deps/pdfium
-if ($LASTEXITCODE) { throw 'PDFium extraction failed' }
+if ($LASTEXITCODE) {throw 'PDFium extraction failed'}
