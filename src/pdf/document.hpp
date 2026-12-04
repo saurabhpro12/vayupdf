@@ -18,8 +18,12 @@ class Document {
         return _fseeki64(file, offset, SEEK_SET) == 0 && fread(buffer, 1, count, file) == count;
     }
 public:
+    static FILE* openReadOnly(const std::filesystem::path& path) {
+        FILE* file=nullptr;
+        return _wfopen_s(&file,path.c_str(),L"rb")==0 ? file : nullptr;
+    }
     explicit Document(const std::filesystem::path& path, const char* password = nullptr)
-        : file_(_wfopen(path.c_str(), L"rb")) {
+        : file_(openReadOnly(path)) {
         if (!file_ || _fseeki64(file_.get(), 0, SEEK_END)) throw std::runtime_error("Cannot read file.");
         const auto length = _ftelli64(file_.get());
         if (length <= 0) throw std::runtime_error("Empty or unreadable file.");

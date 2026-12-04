@@ -1,0 +1,1 @@
+Build with MSVC using the README instructions. Keep synthetic fixtures reproducible and attach the command, architecture, Windows version and expected result to any rendering regression report. Run CTest before proposing changes. Include dependency licence changes with dependency updates.
