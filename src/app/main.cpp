@@ -28,7 +28,8 @@ struct Tab {
     double zoom = 1;
     vayu::Bounds bounds{};
     vayu::Span selection{};
-    int anchor=-1,origin=0,scanned=0;
+    int anchor=-1,origin=0,scanned=0,searchStart=0;
+    unsigned queryGeneration=0,pendingGeneration=0;
     int scroll=0,pan=0,rotation=0;
     bool continuous=true,facing=false;
     int sizing=0;
@@ -95,6 +96,7 @@ void refresh(HWND window) {
     }
     sidebar.document(tabs.empty()?nullptr:tabs[active].document.get(),tabs.empty()?0:tabs[active].page);
     TabCtrl_SetCurSel(strip,static_cast<int>(active));
+    if(!tabs.empty() && tabs[active].worker && tabs[active].worker->searching()) SetTimer(window,1,15,nullptr);
     if(!tabs.empty() && !tabs[active].query.empty()) {
         const auto& t=tabs[active];
         title+=L"  |  "+std::to_wstring(t.matches.size())+L" matches — "+std::to_wstring(t.scanned)+L" pages searched";
@@ -243,6 +245,33 @@ LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
         KillTimer(window,1);
         if(tabs.empty()) return 0;
         auto& t=tabs[active];
+        if(t.worker && t.worker->live()) {
+            if(t.worker->searching()) {
+                std::vector<vayu::TilePacket::Match> found;
+                if(!t.worker->results(found)) {SetTimer(window,1,15,nullptr);return 0;}
+                if(t.pendingGeneration==t.queryGeneration && !t.query.empty()) {
+                    int page=static_cast<int>((static_cast<long long>(t.origin)+t.scanned)%t.document->pages());
+                    bool first=t.matches.empty();
+                    for(auto m:found) {
+                        if(t.matches.size()>=100000)break;
+                        t.matches.push_back({page,m.start,m.length});
+                    }
+                    if(first && !t.matches.empty()) t.page=page;
+                    if(found.size()==1024 && found.back().start+found.back().length>t.searchStart)
+                        t.searchStart=found.back().start+found.back().length;
+                    else {++t.scanned;t.searchStart=0;}
+                    refresh(window);
+                }
+            }
+            if(!t.query.empty() && t.scanned<t.document->pages() && t.matches.size()<100000) {
+                if(!t.worker->busy()) {
+                    int page=static_cast<int>((static_cast<long long>(t.origin)+t.scanned)%t.document->pages());
+                    t.pendingGeneration=t.queryGeneration;t.worker->search(page,t.query,t.exact,t.searchStart);
+                }
+                SetTimer(window,1,15,nullptr);
+            }
+            return 0;
+        }
         if(t.query.empty() || t.scanned>=t.document->pages() || t.matches.size()>=100000) return 0;
         int page=static_cast<int>((static_cast<long long>(t.origin)+t.scanned)%t.document->pages());
         vayu::Text text(*t.document,page);
@@ -311,7 +340,7 @@ LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_KEYDOWN:
         if(wp==VK_ESCAPE && !(GetWindowLongPtrW(window,GWL_STYLE)&WS_OVERLAPPEDWINDOW)) { SendMessageW(window,WM_COMMAND,Fullscreen,0);return 0; }
         if(wp==VK_ESCAPE && !tabs.empty()) {
-            tabs[active].matches.clear(); tabs[active].query.clear(); KillTimer(window,1); refresh(window); return 0;
+            tabs[active].matches.clear(); tabs[active].query.clear(); ++tabs[active].queryGeneration; SetTimer(window,1,15,nullptr); refresh(window); return 0;
         }
         break;
     case WM_INITMENUPOPUP:
@@ -425,11 +454,11 @@ LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
             case Find: {
                 vayu::Prompt input{L"Find text",tab.query};
                 if(vayu::prompt(window,input)) {
-                    tab.query=input.value; tab.origin=tab.page; tab.scanned=0; tab.matches.clear(); tab.matchIndex=0;
+                    tab.query=input.value; tab.origin=tab.page; tab.scanned=0;tab.searchStart=0;++tab.queryGeneration; tab.matches.clear(); tab.matchIndex=0;
                 }
                 break;
             }
-            case Case: tab.exact=!tab.exact; tab.scanned=0; tab.matches.clear(); tab.matchIndex=0;
+            case Case: ++tab.queryGeneration;tab.searchStart=0;tab.exact=!tab.exact; tab.scanned=0; tab.matches.clear(); tab.matchIndex=0;
                 CheckMenuItem(GetMenu(window),Case,MF_BYCOMMAND|(tab.exact?MF_CHECKED:MF_UNCHECKED)); break;
             case NextHit: case PrevHit:
                 if(!tab.matches.empty()) {

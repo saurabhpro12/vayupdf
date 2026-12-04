@@ -1,5 +1,5 @@
 name: Windows
-on: [push, workflow_dispatch]
+on: [push, workflow_dispatch, workflow_call]
 permissions:
   contents: read
 jobs:
@@ -18,6 +18,7 @@ jobs:
       - run: cmake -S . -B build -A ${{ matrix.platform }} "-DCMAKE_PREFIX_PATH=$pwd/deps/pdfium"
       - run: cmake --build build --config Release
       - run: ctest --test-dir build -C Release --output-on-failure
+      - run: ./tests/window.ps1 -Exe build/Release/VayuPDF.exe -First tests/sample.pdf -Second build/corpus/text.pdf
       - shell: pwsh
         run: |
           mkdir stage,dist

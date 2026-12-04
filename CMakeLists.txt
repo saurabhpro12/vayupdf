@@ -37,3 +37,7 @@ add_test(NAME generate-corpus COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DI
 set_tests_properties(generate-corpus PROPERTIES FIXTURES_SETUP corpus)
 add_test(NAME protected-scanned-vector-invalid COMMAND corpus_test "${CMAKE_CURRENT_BINARY_DIR}/corpus")
 set_tests_properties(protected-scanned-vector-invalid PROPERTIES FIXTURES_REQUIRED corpus)
+add_executable(print_test tests/print.cpp)
+target_link_libraries(print_test PRIVATE pdfium gdi32 user32)
+add_test(NAME system-print-roundtrip COMMAND print_test "${CMAKE_SOURCE_DIR}/tests/sample.pdf" "${CMAKE_CURRENT_BINARY_DIR}/printed.pdf")
+set_tests_properties(system-print-roundtrip PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 90)

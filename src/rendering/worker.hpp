@@ -1,6 +1,7 @@
 #pragma once
 #include "../pdf/document.hpp"
 #include <array>
+#include <fpdf_text.h>
 #include <sddl.h>
 #include <type_traits>
 #include <algorithm>
@@ -24,10 +25,15 @@ public:
     ~Handle(){if(h_ && h_!=INVALID_HANDLE_VALUE) CloseHandle(h_);}
     HANDLE get() const {return h_;}
 };
-struct TileRequest { int page,width,height,x,y,rotation; };
+struct TileRequest { int page,width,height,x,y,rotation;
+    int search=0,start=0; };
 struct TilePacket {
     TileRequest request;
     int valid;
+    wchar_t query[1025];
+    int count;
+    struct Match {int start,length;};
+    Match matches[1024];
     unsigned char pixels[256*256*4];
 };
 class Mapping {
@@ -59,7 +65,18 @@ inline int runTileWorker(HANDLE file,HANDLE section,HANDLE incoming,HANDLE outgo
         Page page(nullptr,FPDF_ClosePage);
         while(WaitForSingleObject(incoming,INFINITE)==WAIT_OBJECT_0) {
             auto packet=mapping.get();auto q=packet->request;packet->valid=0;
-            if(validRequest(q,doc.pages())) {
+            if(q.search && q.page>=0 && q.page<doc.pages() && q.start>=0) {
+                if(previous!=q.page || !page) {page.reset(FPDF_LoadPage(doc.get(),q.page));previous=q.page;}
+                packet->count=0;packet->query[1024]=0;
+                auto text=page?FPDFText_LoadPage(page.get()):nullptr;
+                auto search=text?FPDFText_FindStart(text,reinterpret_cast<FPDF_WIDESTRING>(packet->query),q.search==2?FPDF_MATCHCASE:0,q.start):nullptr;
+                if(search) {
+                    while(packet->count<1024 && FPDFText_FindNext(search)) packet->matches[packet->count++]={FPDFText_GetSchResultIndex(search),FPDFText_GetSchCount(search)};
+                    FPDFText_FindClose(search);
+                }
+                if(text) FPDFText_ClosePage(text);
+                packet->valid=1;
+            } else if(validRequest(q,doc.pages())) {
                 if(previous!=q.page || !page) {page.reset(FPDF_LoadPage(doc.get(),q.page));previous=q.page;}
                 int w=std::min(256,q.width-q.x),h=std::min(256,q.height-q.y);
                 auto bitmap=FPDFBitmap_CreateEx(w,h,FPDFBitmap_BGRx,packet->pixels,w*4);
@@ -125,8 +142,23 @@ public:
         if(busy_ || !live()) return;
         request_=q;mapping_.get()->request=q;mapping_.get()->valid=0;busy_=SetEvent(in_.get())!=FALSE;
     }
+    void search(int page,const std::wstring& query,bool exact,int start) {
+        if(busy_ || !live()) return;
+        wcsncpy_s(mapping_.get()->query,query.c_str(),_TRUNCATE);
+        submit({page,0,0,0,0,0,exact?2:1,start});
+    }
+    bool searching() const{return busy_ && request_.search;}
+    bool results(std::vector<TilePacket::Match>& matches) {
+        if(!searching() || WaitForSingleObject(out_.get(),0)!=WAIT_OBJECT_0) return false;
+        busy_=false;int count=std::clamp(mapping_.get()->count,0,1024);
+        for(int i=0;i<count;++i) {
+            auto m=mapping_.get()->matches[i];
+            if(m.start>=0 && m.length>0 && m.start<=INT_MAX-m.length) matches.push_back(m);
+        }
+        return true;
+    }
     bool collect(TileRequest& q,std::vector<unsigned char>& data) {
-        if(!busy_ || WaitForSingleObject(out_.get(),0)!=WAIT_OBJECT_0) return false;
+        if(!busy_ || searching() || WaitForSingleObject(out_.get(),0)!=WAIT_OBJECT_0) return false;
         busy_=false;q=request_;
         if(!mapping_.get()->valid) return false;
         auto size=static_cast<size_t>(std::min(256,q.width-q.x))*std::min(256,q.height-q.y)*4;

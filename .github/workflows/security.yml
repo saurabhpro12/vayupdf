@@ -1,0 +1,26 @@
+name: Security checks
+on:
+  push:
+    paths: ['src/**', 'scripts/dependency.ps1', '.github/workflows/security.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  analysis:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - run: ./scripts/dependency.ps1
+      - run: cmake -S . -B build -A x64 "-DCMAKE_PREFIX_PATH=$pwd/deps/pdfium" "-DCMAKE_CXX_FLAGS=/analyze"
+      - run: cmake --build build --target VayuPDF --config Release
+  vulnerabilities:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aquasecurity/trivy-action@0.33.1
+        with:
+          scan-type: fs
+          scan-ref: .
+          severity: HIGH,CRITICAL
+          scanners: vuln
+          exit-code: '1'

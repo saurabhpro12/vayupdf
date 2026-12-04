@@ -1,0 +1,31 @@
+name: Versioned release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: read
+jobs:
+  packages:
+    uses: ./.github/workflows/windows.yml
+  publish:
+    needs: packages
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: packages
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -eu
+          mkdir release
+          cp packages/*/*.exe packages/*/*.zip release/
+          for arch in x64 ARM64; do
+            cp "packages/VayuPDF-$arch/sbom.cdx.json" "release/VayuPDF-$arch.cdx.json"
+          done
+          (cd release && sha256sum * > ../SHA256SUMS)
+          gh release create "$TAG" release/* SHA256SUMS --repo "$REPO" --verify-tag --generate-notes
