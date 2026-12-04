@@ -7,6 +7,7 @@
 #include "prompt.hpp"
 #include "../search/text.hpp"
 #include "../cache/tiles.hpp"
+#include "../settings/preferences.hpp"
 #include "../rendering/worker.hpp"
 #include <array>
 #include <windowsx.h>
@@ -39,16 +40,40 @@ struct Tab {
 };
 std::vector<Tab> tabs;
 size_t active = 0;
-HWND strip{};
+HWND strip{}; HMENU history{};
 vayu::TileCache cache;
 size_t cacheChoice=0;
+std::unique_ptr<vayu::Preferences> prefs;
+bool restoreSession=false,rememberPosition=true;
+std::vector<std::pair<std::filesystem::path,int>> recent;
+void recordPosition(const Tab& tab) {
+    auto i=std::find_if(recent.begin(),recent.end(),[&](const auto& e){return e.first==tab.source;});
+    if(i!=recent.end()) recent.erase(i);
+    recent.insert(recent.begin(),{tab.source,rememberPosition?tab.page:0});
+    if(recent.size()>20) recent.resize(20);
+}
+void saveSettings() {
+    for(auto& t:tabs) recordPosition(t);
+    if(!prefs || !prefs->start()) return;
+    bool ok=true;
+    auto put=[&](const wchar_t* section,const wchar_t* key,const std::wstring& value){if(!prefs->put(section,key,value))ok=false;};
+    put(L"Reader",L"Cache",std::to_wstring(cacheChoice));put(L"Reader",L"Restore",std::to_wstring(restoreSession));
+    put(L"Reader",L"Position",std::to_wstring(rememberPosition));
+    for(size_t i=0;i<recent.size();++i) {
+        auto key=std::to_wstring(i);put(L"Recent",key.c_str(),recent[i].first.wstring());
+        put(L"Page",key.c_str(),std::to_wstring(rememberPosition?recent[i].second:0));
+    }
+    if(restoreSession) for(size_t i=0;i<std::min<size_t>(tabs.size(),64);++i)
+        put(L"Session",std::to_wstring(i).c_str(),tabs[i].source.wstring());
+    prefs->finish(ok);
+}
 constexpr std::array<unsigned,7> cacheMiB={0,32,64,128,256,512,1024};
 void budget() { MEMORYSTATUSEX m{sizeof(m)}; GlobalMemoryStatusEx(&m);
     auto available=static_cast<size_t>(m.ullAvailPhys); size_t desired=cacheChoice ? size_t(cacheMiB[cacheChoice])<<20 : std::clamp(available/20,size_t(32)<<20,size_t(256)<<20);
     cache.limit(std::min(desired,std::max(size_t(4)<<20,available/4)));
 }
 constexpr int tabHeight=28;
-enum Command { Open = 1, Close, NextTab, Previous, Next, Smaller, Larger, Fit, Print, Jump, First, Last, PrevTab, Find, NextHit, PrevHit, Copy, SelectText, Case, Continuous, Rotate, CustomZoom, Fullscreen };
+enum Command { Open = 1, Close, NextTab, Previous, Next, Smaller, Larger, Fit, Print, Jump, First, Last, PrevTab, Find, NextHit, PrevHit, Copy, SelectText, Case, Continuous, Rotate, CustomZoom, Fullscreen, Restore, Remember, ClearHistory };
 void refresh(HWND window) {
     std::wstring title = L"VayuPDF";
     if (!tabs.empty()) {
@@ -89,6 +114,9 @@ void open(HWND window, const std::filesystem::path& path) {
         tabs.push_back({path.filename().wstring(), std::move(doc)});
         active = tabs.size() - 1;
         tabs.back().source=path;
+        if(rememberPosition) for(auto& entry:recent) if(entry.first==path)
+            tabs.back().page=std::clamp(entry.second,0,tabs.back().document->pages()-1);
+        recordPosition(tabs.back());
         if(!protectedFile) tabs.back().worker=std::make_unique<vayu::Worker>(path);
         TCITEMW item{}; item.mask=TCIF_TEXT; item.pszText=tabs.back().name.data();
         TabCtrl_InsertItem(strip,static_cast<int>(active),&item);
@@ -228,6 +256,12 @@ LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
             tabs[active].matches.clear(); tabs[active].query.clear(); KillTimer(window,1); refresh(window); return 0;
         }
         break;
+    case WM_INITMENUPOPUP:
+        if(reinterpret_cast<HMENU>(wp)==history) {
+            while(GetMenuItemCount(history)>0) DeleteMenu(history,0,MF_BYPOSITION);
+            for(size_t i=0;i<recent.size();++i) AppendMenuW(history,0,200+i,recent[i].first.c_str());
+        }
+        return 0;
     case WM_CREATE:
         strip=CreateWindowW(WC_TABCONTROLW,L"",WS_CHILD|WS_VISIBLE|WS_TABSTOP,0,0,0,tabHeight,
             window,nullptr,GetModuleHandleW(nullptr),nullptr);
@@ -242,7 +276,15 @@ LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_SIZE: MoveWindow(strip,0,0,LOWORD(lp),tabHeight,TRUE); return 0;
     case WM_COMMAND: {
         auto cmd=LOWORD(wp);
-        if(cmd>=100 && cmd<107) {cacheChoice=cmd-100;budget();}
+        if(cmd>=200 && cmd<200+recent.size()) {auto path=recent[cmd-200].first;open(window,path);}
+        else if(cmd==Restore || cmd==Remember || cmd==ClearHistory) {
+            if(cmd==Restore) restoreSession=!restoreSession;
+            if(cmd==Remember) rememberPosition=!rememberPosition;
+            if(cmd==ClearHistory) recent.clear();
+            CheckMenuItem(GetMenu(window),Restore,MF_BYCOMMAND|(restoreSession?MF_CHECKED:MF_UNCHECKED));
+            CheckMenuItem(GetMenu(window),Remember,MF_BYCOMMAND|(rememberPosition?MF_CHECKED:MF_UNCHECKED));
+        }
+        else if(cmd>=100 && cmd<107) {cacheChoice=cmd-100;budget();}
         else if(cmd==Fullscreen) {
             static WINDOWPLACEMENT saved{sizeof(saved)};static HMENU oldMenu{};
             auto style=GetWindowLongPtrW(window,GWL_STYLE);
@@ -310,7 +352,7 @@ LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
                 }
                 break;
             }
-            case Close: cache.forget(tab.document.get());TabCtrl_DeleteItem(strip,static_cast<int>(active)); tabs.erase(tabs.begin()+active); active=active?active-1:0; break;
+            case Close: recordPosition(tab);cache.forget(tab.document.get());TabCtrl_DeleteItem(strip,static_cast<int>(active)); tabs.erase(tabs.begin()+active); active=active?active-1:0; break;
             case NextTab: active=(active+1)%tabs.size(); break;
             case Previous: tab.page=std::max(0,tab.page-1); break;
             case Next: tab.page=std::min(tab.document->pages()-1,tab.page+1); break;
@@ -332,7 +374,7 @@ LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
         DragFinish(drop); return 0;
     }
     case WM_PAINT: { PAINTSTRUCT ps{}; auto dc=BeginPaint(window,&ps); paint(window,dc); EndPaint(window,&ps); return 0; }
-    case WM_DESTROY: tabs.clear(); PostQuitMessage(0); return 0;
+    case WM_DESTROY: saveSettings();tabs.clear(); PostQuitMessage(0); return 0;
     }
     return DefWindowProcW(window,msg,wp,lp);
 }
@@ -354,6 +396,14 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int show) {
     wc.hCursor=LoadCursorW(nullptr,IDC_ARROW); wc.hbrBackground=GetSysColorBrush(COLOR_WINDOW);
     wc.style=CS_HREDRAW|CS_VREDRAW;
     RegisterClassW(&wc);
+    prefs=std::make_unique<vayu::Preferences>();
+    cacheChoice=std::clamp(prefs->number(L"Reader",L"Cache",0),0,6);
+    restoreSession=prefs->number(L"Reader",L"Restore",0)!=0;
+    rememberPosition=prefs->number(L"Reader",L"Position",1)!=0;
+    for(int i=0;i<20;++i) {
+        auto key=std::to_wstring(i);auto path=prefs->string(L"Recent",key.c_str());
+        if(path.empty()) break;recent.emplace_back(path,prefs->number(L"Page",key.c_str(),0));
+    }
     HMENU menu=CreateMenu(), file=CreatePopupMenu(), view=CreatePopupMenu();
     AppendMenuW(menu,MF_POPUP,(UINT_PTR)file,L"&File"); AppendMenuW(menu,MF_POPUP,(UINT_PTR)view,L"&View");
     HMENU edit=CreatePopupMenu(); AppendMenuW(menu,MF_POPUP,(UINT_PTR)edit,L"&Edit");
@@ -361,6 +411,11 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int show) {
     AppendMenuW(edit,0,NextHit,L"Next result\tF3"); AppendMenuW(edit,0,PrevHit,L"Previous result\tShift+F3");
     AppendMenuW(edit,0,SelectText,L"Select page text\tCtrl+A"); AppendMenuW(edit,0,Copy,L"&Copy\tCtrl+C");
     AppendMenuW(file,0,Open,L"&Open…\tCtrl+O"); AppendMenuW(file,0,Close,L"&Close\tCtrl+W");
+    history=CreatePopupMenu();AppendMenuW(file,MF_POPUP,(UINT_PTR)history,L"Recent documents");
+    for(size_t i=0;i<recent.size();++i) AppendMenuW(history,0,200+i,recent[i].first.c_str());
+    AppendMenuW(file,restoreSession?MF_CHECKED:0,Restore,L"Restore session at startup");
+    AppendMenuW(file,rememberPosition?MF_CHECKED:0,Remember,L"Remember reading position");
+    AppendMenuW(file,0,ClearHistory,L"Clear recent history");
     AppendMenuW(file,0,Print,L"&Print…\tCtrl+P");
     AppendMenuW(view,0,NextTab,L"Next &document\tCtrl+Tab"); AppendMenuW(view,0,Previous,L"&Previous page");
     HMENU limits=CreatePopupMenu();AppendMenuW(view,MF_POPUP,(UINT_PTR)limits,L"Render cache");
@@ -376,6 +431,12 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int show) {
     DragAcceptFiles(window,TRUE);
     int argc=0; auto args=CommandLineToArgvW(GetCommandLineW(),&argc);
     for(int i=1;args && i<argc;++i) open(window,args[i]);
+    if(argc==1 && restoreSession) {
+        for(int i=0;i<64;++i) {
+            auto path=prefs->string(L"Session",std::to_wstring(i).c_str());
+            if(path.empty()) break;if(GetFileAttributesW(path.c_str())!=INVALID_FILE_ATTRIBUTES) open(window,path);
+        }
+    }
     LocalFree(args); ShowWindow(window,show);
     ACCEL keys[]={{FVIRTKEY,VK_F11,Fullscreen},{FCONTROL|FVIRTKEY,'F',Find},{FSHIFT|FVIRTKEY,VK_F3,PrevHit},{FVIRTKEY,VK_F3,NextHit},
         {FCONTROL|FVIRTKEY,'A',SelectText},{FCONTROL|FVIRTKEY,'C',Copy},{FVIRTKEY,VK_HOME,First},{FVIRTKEY,VK_END,Last},{FCONTROL|FSHIFT|FVIRTKEY,VK_TAB,PrevTab},{FCONTROL|FVIRTKEY,'G',Jump},{FCONTROL|FVIRTKEY,'P',Print},{FCONTROL|FVIRTKEY,'O',Open},{FCONTROL|FVIRTKEY,'W',Close},{FCONTROL|FVIRTKEY,VK_TAB,NextTab},

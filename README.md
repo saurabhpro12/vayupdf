@@ -23,3 +23,5 @@ Parsing and painting currently run synchronously in the UI process with the user
 Session settings, sidebar, worker isolation and asynchronous rendering remain open. Performance and compatibility targets await measurements. The generated sparse files exercise offset handling and are unsuitable for benchmarking scan decoding.
 
 The current preview also supports mouse-wheel continuous scrolling, page rotation, full screen, current-page-first text search, match outlines, mouse text selection and copying. Unencrypted screen rendering uses a separate tile process. The font-independent synthetic test hashes no screenshots; it checks known foreground and background pixels in PDFium output.
+
+Reading positions, recent files, cache choice and optional session restoration are stored under the Windows user's Local App Data directory. The portable ZIP includes a portable.flag marker to use an adjacent settings file. User-interface measurements are reported in window.json and the captured window is included as window.png when the runner supports capture.

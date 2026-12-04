@@ -1,6 +1,9 @@
 #pragma once
 #include "../pdf/document.hpp"
 #include <array>
+#include <sddl.h>
+#include <type_traits>
+#include <algorithm>
 #include <cwchar>
 #include <string>
 #include <utility>
@@ -71,6 +74,17 @@ inline int runTileWorker(HANDLE file,HANDLE section,HANDLE incoming,HANDLE outgo
     } catch(...) {code=3;}
     FPDF_DestroyLibrary();return code;
 }
+inline bool lowerIntegrity(HANDLE process) {
+    HANDLE raw=nullptr;
+    if(!OpenProcessToken(process,TOKEN_ADJUST_DEFAULT|TOKEN_ADJUST_PRIVILEGES|TOKEN_QUERY,&raw)) return false;
+    Handle token(raw);
+    PSID sid=nullptr;
+    if(!ConvertStringSidToSidW(L"S-1-16-4096",&sid)) return false;
+    TOKEN_MANDATORY_LABEL label{{sid,SE_GROUP_INTEGRITY}};
+    bool ok=AdjustTokenPrivileges(raw,TRUE,nullptr,0,nullptr,nullptr) &&
+        SetTokenInformation(raw,TokenIntegrityLevel,&label,sizeof(label)+GetLengthSid(sid));
+    LocalFree(sid);return ok;
+}
 class Worker {
     SECURITY_ATTRIBUTES inheritable_{sizeof(SECURITY_ATTRIBUTES),nullptr,TRUE};
     Handle section_{CreateFileMappingW(INVALID_HANDLE_VALUE,&inheritable_,PAGE_READWRITE,0,sizeof(TilePacket),nullptr)};
@@ -103,7 +117,7 @@ public:
         DeleteProcThreadAttributeList(si.lpAttributeList);
         if(!launched) return;
         Handle thread(pi.hThread);process_=Handle(pi.hProcess);
-        if(!AssignProcessToJobObject(job_.get(),pi.hProcess) || ResumeThread(pi.hThread)==DWORD(-1)) TerminateProcess(pi.hProcess,1);
+        if(!lowerIntegrity(pi.hProcess) || !AssignProcessToJobObject(job_.get(),pi.hProcess) || ResumeThread(pi.hThread)==DWORD(-1)) TerminateProcess(pi.hProcess,1);
     }
     bool live() const {return process_.get() && WaitForSingleObject(process_.get(),0)==WAIT_TIMEOUT;}
     bool busy() const{return busy_;}
