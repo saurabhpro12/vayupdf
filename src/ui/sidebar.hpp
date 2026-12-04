@@ -7,6 +7,7 @@
 
 namespace vayu {
 class Sidebar {
+    TileCache thumbnails_;
     HWND combo_{},pages_{},tree_{};
     Document* current_=nullptr;
     bool shown_=false,outline_=false;
@@ -32,6 +33,8 @@ class Sidebar {
         }
     }
 public:
+    void thumbnailLimit(size_t n){thumbnails_.limit(n);}
+    void forget(Document* doc){thumbnails_.forget(doc);}
     static constexpr int comboId=310,pageId=311;
     int width=164;
     void create(HWND window) {
@@ -86,21 +89,28 @@ public:
         SetBkMode(item.hDC,TRANSPARENT);SetTextColor(item.hDC,GetSysColor(selected?COLOR_HIGHLIGHTTEXT:COLOR_WINDOWTEXT));
         auto label=std::to_wstring(item.itemID+1);r.top=r.bottom-18;
         DrawTextW(item.hDC,label.c_str(),-1,&r,DT_CENTER|DT_SINGLELINE);
-        auto page=FPDF_LoadPage(current_->get(),static_cast<int>(item.itemID));if(!page)return;
-        double w=FPDF_GetPageWidthF(page),h=FPDF_GetPageHeightF(page);
+        FS_SIZEF size{};
+        if(!FPDF_GetPageSizeByIndexF(current_->get(),static_cast<int>(item.itemID),&size))return;
+        double w=size.width,h=size.height;
         if(w>0 && h>0 && std::isfinite(w) && std::isfinite(h)) {
             double scale=std::min(96/w,76/h);
             int tw=std::max(1,int(w*scale)),th=std::max(1,int(h*scale));
-            auto bmp=FPDFBitmap_Create(tw,th,0);
-            if(bmp) {
-                FPDFBitmap_FillRect(bmp,0,0,tw,th,0xffffffff);
-                FPDF_RenderPageBitmap(bmp,page,0,0,tw,th,0,FPDF_ANNOT);
+            TileKey key{current_,static_cast<int>(item.itemID),tw,th,0,0,0};
+            auto pixels=thumbnails_.lookup(key);
+            if(!pixels) {
+                auto page=FPDF_LoadPage(current_->get(),static_cast<int>(item.itemID));if(!page)return;
+                std::vector<unsigned char> data(static_cast<size_t>(tw)*th*4,255);
+                auto bmp=FPDFBitmap_CreateEx(tw,th,FPDFBitmap_BGRx,data.data(),tw*4);
+                if(bmp) {FPDF_RenderPageBitmap(bmp,page,0,0,tw,th,0,FPDF_ANNOT);FPDFBitmap_Destroy(bmp);}
+                FPDF_ClosePage(page);
+                if(!bmp)return;
+                thumbnails_.put(key,std::move(data));pixels=thumbnails_.lookup(key);
+            }
+            if(pixels) {
                 BITMAPINFO info{};info.bmiHeader={sizeof(BITMAPINFOHEADER),tw,-th,1,32,BI_RGB};
-                SetDIBitsToDevice(item.hDC,(width-tw)/2,item.rcItem.top+2,tw,th,0,0,0,th,FPDFBitmap_GetBuffer(bmp),&info,DIB_RGB_COLORS);
-                FPDFBitmap_Destroy(bmp);
+                SetDIBitsToDevice(item.hDC,(width-tw)/2,item.rcItem.top+2,tw,th,0,0,0,th,pixels,&info,DIB_RGB_COLORS);
             }
         }
-        FPDF_ClosePage(page);
     }
 };
 }

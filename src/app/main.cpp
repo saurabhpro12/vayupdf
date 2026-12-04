@@ -9,6 +9,8 @@
 #include "../cache/tiles.hpp"
 #include "../settings/preferences.hpp"
 #include "../rendering/worker.hpp"
+#include "../rendering/composition.hpp"
+#include <dwmapi.h>
 #include <array>
 #include <windowsx.h>
 #include <cmath>
@@ -42,14 +44,24 @@ struct Tab {
     std::unique_ptr<vayu::Worker> worker;
     std::filesystem::path source;
     bool restarted=false;
+    ULONGLONG scrollingUntil=0;int direction=1;
 };
 std::vector<Tab> tabs;
 size_t active = 0;
 vayu::Sidebar sidebar;
 HWND strip{}; HMENU history{};
-vayu::TileCache cache;
+vayu::TileCache cache,previews;
 size_t cacheChoice=0;
-int performanceMode=0,docColour=0,defaultLayout=0,defaultSizing=0;
+int performanceMode=0,docColour=0,defaultLayout=0,defaultSizing=0,theme=0;
+bool accelerated=true;
+vayu::Composition composition;
+bool dark() {
+    if(theme!=0)return theme==2;
+    DWORD light=1,bytes=sizeof(light);
+    RegGetValueW(HKEY_CURRENT_USER,L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",L"AppsUseLightTheme",RRF_RT_REG_DWORD,nullptr,&light,&bytes);
+    return light==0;
+}
+void themeWindow(HWND hwnd) {BOOL useDark=dark();DwmSetWindowAttribute(hwnd,20,&useDark,sizeof(useDark));}
 std::unique_ptr<vayu::Preferences> prefs;
 bool restoreSession=false,rememberPosition=true;
 std::vector<std::pair<std::filesystem::path,int>> recent;
@@ -64,6 +76,7 @@ void saveSettings() {
     if(!prefs || !prefs->start()) return;
     bool ok=true;
     auto put=[&](const wchar_t* section,const wchar_t* key,const std::wstring& value){if(!prefs->put(section,key,value))ok=false;};
+    put(L"Reader",L"Theme",std::to_wstring(theme));put(L"Reader",L"Hardware",std::to_wstring(accelerated));
     put(L"Reader",L"Colour",std::to_wstring(docColour));
     put(L"Reader",L"Layout",std::to_wstring(defaultLayout));
     put(L"Reader",L"Sizing",std::to_wstring(defaultSizing));
@@ -81,12 +94,13 @@ void saveSettings() {
 constexpr std::array<unsigned,7> cacheMiB={0,32,64,128,256,512,1024};
 void budget() { MEMORYSTATUSEX m{sizeof(m)}; GlobalMemoryStatusEx(&m);
     auto available=static_cast<size_t>(m.ullAvailPhys); size_t desired=cacheChoice ? size_t(cacheMiB[cacheChoice])<<20 : std::clamp(available/(performanceMode==1?64:performanceMode==2?10:20),size_t(32)<<20,size_t(256)<<20);
-    cache.limit(std::min(desired,std::max(size_t(4)<<20,available/4)));
+    auto total=std::min(desired,std::max(size_t(4)<<20,available/4));
+    cache.limit(total-total/8);sidebar.thumbnailLimit(total/16);previews.limit(total/16);
 }
 int tabHeight=58;
 HWND toolbar{},pageEntry{},status{};
 bool resizingSidebar=false;
-enum Command { Open = 1, Close, NextTab, Previous, Next, Smaller, Larger, Fit, Print, Jump, First, Last, PrevTab, Find, NextHit, PrevHit, Copy, SelectText, Case, Continuous, Facing, Rotate, CustomZoom, Fullscreen, Restore, Remember, ClearHistory, SidebarView, FitWidth, Actual, Properties, Defaults, NormalColour, Sepia, Invert, Balanced, LowMemory, Performance };
+enum Command { Open = 1, Close, NextTab, Previous, Next, Smaller, Larger, Fit, Print, Jump, First, Last, PrevTab, Find, NextHit, PrevHit, Copy, SelectText, Case, Continuous, Facing, Rotate, CustomZoom, Fullscreen, Restore, Remember, ClearHistory, SidebarView, FitWidth, Actual, Properties, Defaults, NormalColour, Sepia, Invert, Balanced, LowMemory, Performance, AutomaticTheme, LightTheme, DarkTheme, Hardware };
 void refresh(HWND window) {
     std::wstring title = L"VayuPDF";
     if (!tabs.empty()) {
@@ -158,7 +172,8 @@ void paint(HWND window, HDC dc) {
     int offset=std::max(0,tab.scroll);
     tab.visible.clear();
     RECT background{left,tabHeight,left+w,tabHeight+h};
-    FillRect(dc,&background,GetSysColorBrush(COLOR_APPWORKSPACE));
+    HBRUSH canvas=CreateSolidBrush(dark()?RGB(52,52,54):RGB(212,212,214));
+    FillRect(dc,&background,canvas);DeleteObject(canvas);
     budget();
     if(tab.worker && !tab.worker->live()) {
         if(!tab.restarted) {tab.restarted=true;tab.worker=std::make_unique<vayu::Worker>(tab.source);}
@@ -167,6 +182,7 @@ void paint(HWND window, HDC dc) {
             return;
         }
     }
+    bool rapid=GetTickCount64()<tab.scrollingUntil;
     int firstPage=tab.page-tab.page%columns;
     for(int pageNo=firstPage,top=tabHeight-offset;top<tabHeight+h && pageNo<tab.document->pages();
         ++pageNo,top+=(pageNo%columns==0?row:0)) {
@@ -187,13 +203,24 @@ void paint(HWND window, HDC dc) {
         int y=top+(row-height)/2;
         vayu::Bounds box{x,y,width,height,tab.rotation};tab.visible.push_back({pageNo,box});
         constexpr int side=256;
+        auto previewSize=[](int width,int height) {double scale=std::min(1.,128./std::max(width,height));
+            return std::pair{std::max(1,int(width*scale)),std::max(1,int(height*scale))};};
+        auto [pwSmall,phSmall]=previewSize(width,height);
+        vayu::TileKey previewKey{tab.document.get(),pageNo,pwSmall,phSmall,0,0,tab.rotation};
+        auto preview=previews.lookup(previewKey);
+        if(preview && !docColour) {
+            BITMAPINFO info{};info.bmiHeader={sizeof(BITMAPINFOHEADER),pwSmall,-phSmall,1,32,BI_RGB};
+            StretchDIBits(dc,x,y,width,height,0,0,pwSmall,phSmall,preview,&info,DIB_RGB_COLORS,SRCCOPY);
+        }
+        if(rapid && !docColour && tab.worker && tab.worker->live() && !preview && !tab.worker->busy())
+            tab.worker->submit({pageNo,pwSmall,phSmall,0,0,tab.rotation});
         for(int ty=std::max(0,tabHeight-y)/side*side;ty<height && y+ty<tabHeight+h;ty+=side) {
             for(int tx=std::max(0,left-x)/side*side;tx<width && x+tx<left+w;tx+=side) {
                 int tw=std::min(side,width-tx),th=std::min(side,height-ty);
                 vayu::TileKey key{tab.document.get(),pageNo,width,height,tx,ty,tab.rotation};
                 auto pixels=cache.lookup(key);
                 if(!pixels && tab.worker && tab.worker->live()) {
-                    if(!tab.worker->busy()) tab.worker->submit({pageNo,width,height,tx,ty,tab.rotation});
+                    if(!rapid && !tab.worker->busy()) tab.worker->submit({pageNo,width,height,tx,ty,tab.rotation});
                     SetTimer(window,2,10,nullptr);continue;
                 }
                 if(!pixels) {
@@ -218,6 +245,7 @@ void paint(HWND window, HDC dc) {
                     }
                     pixels=coloured.data();
                 }
+                if(accelerated && composition.tile(dc,x+tx,y+ty,tw,th,pixels)) continue;
                 SetDIBitsToDevice(dc,x+tx,y+ty,tw,th,0,0,0,th,pixels,&info,DIB_RGB_COLORS);
             }
         }
@@ -228,6 +256,19 @@ void paint(HWND window, HDC dc) {
             if(tab.selection.page==pageNo) text.highlight(dc,box,tab.selection,RGB(30,100,230));
         }
         if(!tab.continuous && (pageNo+1)%columns==0) break;
+        if(tab.worker && !tab.worker->busy() && !rapid && performanceMode!=1 && tab.query.empty()) {
+            int next=pageNo+tab.direction;
+            if(next>=0 && next<tab.document->pages() && (next<firstPage || next>=firstPage+columns)) {
+                FS_SIZEF dim{};
+                if(FPDF_GetPageSizeByIndexF(tab.document->get(),next,&dim) && dim.width>0 && dim.height>0 &&
+                    std::isfinite(dim.width) && std::isfinite(dim.height)) {
+                    double a=dim.width,b=dim.height;if(tab.rotation%2)std::swap(a,b);
+                    int nw=std::max(1,int(128*a/std::max(a,b))),nh=std::max(1,int(128*b/std::max(a,b)));
+                    vayu::TileKey key{tab.document.get(),next,nw,nh,0,0,tab.rotation};
+                    if(!previews.lookup(key)) {tab.worker->submit({next,nw,nh,0,0,tab.rotation});SetTimer(window,2,15,nullptr);}
+                }
+            }
+        }
     }
 }
 LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
@@ -238,7 +279,9 @@ LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
             if(tabs.empty()) return 0;
             auto& t=tabs[active];vayu::TileRequest q{};std::vector<unsigned char> data;
             if(t.worker && t.worker->collect(q,data)) {
-                cache.put({t.document.get(),q.page,q.width,q.height,q.x,q.y,q.rotation},std::move(data));
+                vayu::TileKey key{t.document.get(),q.page,q.width,q.height,q.x,q.y,q.rotation};
+                if(q.width<=128 && q.height<=128) previews.put(key,data);
+                cache.put(key,std::move(data));
             }
             InvalidateRect(window,nullptr,FALSE);return 0;
         }
@@ -312,6 +355,8 @@ LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_MOUSEHWHEEL: case WM_MOUSEWHEEL: {
         if(tabs.empty()) return 0;
         auto& t=tabs[active]; int delta=GET_WHEEL_DELTA_WPARAM(wp);
+        if(t.worker && !t.worker->searching())t.worker->cancel();
+        t.scrollingUntil=GetTickCount64()+100;t.direction=delta<0?1:-1;
         if(msg==WM_MOUSEHWHEEL || (GET_KEYSTATE_WPARAM(wp)&MK_SHIFT)) t.pan+=delta/2;
         else if(GET_KEYSTATE_WPARAM(wp)&MK_CONTROL)
             t.zoom=std::clamp(t.zoom*std::pow(1.25,delta/120.),0.125,8.);
@@ -337,10 +382,21 @@ LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
         } else t.page=std::clamp(t.page+(delta<0?1:-1),0,t.document->pages()-1);
         refresh(window);return 0;
     }
+    case WM_SETTINGCHANGE: themeWindow(window);InvalidateRect(window,nullptr,TRUE);return 0;
+    case WM_DPICHANGED: {
+        auto r=reinterpret_cast<RECT*>(lp);SetWindowPos(window,nullptr,r->left,r->top,r->right-r->left,r->bottom-r->top,SWP_NOZORDER|SWP_NOACTIVATE);
+        refresh(window);return 0;
+    }
+    case WM_CTLCOLOREDIT: case WM_CTLCOLORSTATIC: case WM_CTLCOLORLISTBOX:
+        if(dark()) {
+            auto dc=reinterpret_cast<HDC>(wp);SetTextColor(dc,RGB(235,235,235));SetBkColor(dc,RGB(54,54,56));
+            SetDCBrushColor(dc,RGB(54,54,56));return reinterpret_cast<LRESULT>(GetStockObject(DC_BRUSH));
+        }
+        break;
     case WM_KEYDOWN:
         if(wp==VK_ESCAPE && !(GetWindowLongPtrW(window,GWL_STYLE)&WS_OVERLAPPEDWINDOW)) { SendMessageW(window,WM_COMMAND,Fullscreen,0);return 0; }
         if(wp==VK_ESCAPE && !tabs.empty()) {
-            tabs[active].matches.clear(); tabs[active].query.clear(); ++tabs[active].queryGeneration; SetTimer(window,1,15,nullptr); refresh(window); return 0;
+            tabs[active].matches.clear(); tabs[active].query.clear(); ++tabs[active].queryGeneration;if(tabs[active].worker && tabs[active].worker->searching())tabs[active].worker->cancel(); SetTimer(window,1,15,nullptr); refresh(window); return 0;
         }
         break;
     case WM_INITMENUPOPUP:
@@ -394,7 +450,9 @@ LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_COMMAND: {
         auto cmd=LOWORD(wp);
         if(pageEntry && reinterpret_cast<HWND>(lp)==pageEntry) return 0;
-        if(cmd==Defaults) ShellExecuteW(window,L"open",L"ms-settings:defaultapps",nullptr,nullptr,SW_SHOWNORMAL);
+        if(cmd>=AutomaticTheme && cmd<=DarkTheme) {theme=cmd-AutomaticTheme;themeWindow(window);refresh(window);}
+        else if(cmd==Hardware) {accelerated=!accelerated;CheckMenuItem(GetMenu(window),Hardware,MF_BYCOMMAND|(accelerated?MF_CHECKED:MF_UNCHECKED));refresh(window);}
+        else if(cmd==Defaults) ShellExecuteW(window,L"open",L"ms-settings:defaultapps",nullptr,nullptr,SW_SHOWNORMAL);
         else if(cmd>=NormalColour && cmd<=Invert) {docColour=cmd-NormalColour;refresh(window);}
         else if(cmd>=Balanced && cmd<=Performance) {performanceMode=cmd-Balanced;budget();}
         else if(cmd==SidebarView || (cmd==vayu::Sidebar::comboId && HIWORD(wp)==CBN_SELCHANGE)) {
@@ -486,7 +544,7 @@ LRESULT CALLBACK procedure(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
                 }
                 break;
             }
-            case Close: sidebar.document(nullptr,0);recordPosition(tab);cache.forget(tab.document.get());TabCtrl_DeleteItem(strip,static_cast<int>(active)); tabs.erase(tabs.begin()+active); active=active?active-1:0; break;
+            case Close: sidebar.document(nullptr,0);recordPosition(tab);cache.forget(tab.document.get());previews.forget(tab.document.get());sidebar.forget(tab.document.get());TabCtrl_DeleteItem(strip,static_cast<int>(active)); tabs.erase(tabs.begin()+active); active=active?active-1:0; break;
             case NextTab: active=(active+1)%tabs.size(); break;
             case Previous: tab.page=std::max(0,tab.page-1); break;
             case Next: tab.page=std::min(tab.document->pages()-1,tab.page+1); break;
@@ -522,7 +580,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int show) {
         return vayu::runTileWorker(handles[0],handles[1],handles[2],handles[3]);
     }
     LocalFree(workerArgs);
-    SetProcessDPIAware();
+    if(!SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) SetProcessDPIAware();
     OleInitialize(nullptr);
     INITCOMMONCONTROLSEX controls{sizeof(controls),ICC_TAB_CLASSES|ICC_TREEVIEW_CLASSES|ICC_BAR_CLASSES}; InitCommonControlsEx(&controls);
     FPDF_InitLibrary();
@@ -532,6 +590,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int show) {
     RegisterClassW(&wc);
     prefs=std::make_unique<vayu::Preferences>();
     cacheChoice=std::clamp(prefs->number(L"Reader",L"Cache",0),0,6);
+    theme=std::clamp(prefs->number(L"Reader",L"Theme",0),0,2);accelerated=prefs->number(L"Reader",L"Hardware",1)!=0;
     docColour=std::clamp(prefs->number(L"Reader",L"Colour",0),0,2);
     defaultLayout=std::clamp(prefs->number(L"Reader",L"Layout",0),0,2);
     defaultSizing=std::clamp(prefs->number(L"Reader",L"Sizing",0),0,2);
@@ -559,6 +618,9 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int show) {
     HMENU limits=CreatePopupMenu();AppendMenuW(view,MF_POPUP,(UINT_PTR)limits,L"Render cache");
     for(size_t i=0;i<cacheMiB.size();++i) AppendMenuW(limits,0,100+i,i?(std::to_wstring(cacheMiB[i])+L" MiB").c_str():L"Automatic");
     AppendMenuW(file,0,Properties,L"Document properties");AppendMenuW(file,0,Defaults,L"Default reader settings");
+    HMENU themes=CreatePopupMenu();AppendMenuW(view,MF_POPUP,(UINT_PTR)themes,L"Window theme");
+    AppendMenuW(themes,0,AutomaticTheme,L"Windows system");AppendMenuW(themes,0,LightTheme,L"Light");AppendMenuW(themes,0,DarkTheme,L"Neutral dark");
+    AppendMenuW(view,accelerated?MF_CHECKED:0,Hardware,L"Hardware composition");
     HMENU colours=CreatePopupMenu();AppendMenuW(view,MF_POPUP,(UINT_PTR)colours,L"Document colours");
     AppendMenuW(colours,0,NormalColour,L"Original");AppendMenuW(colours,0,Sepia,L"Sepia");AppendMenuW(colours,0,Invert,L"Inverted");
     HMENU modes=CreatePopupMenu();AppendMenuW(view,MF_POPUP,(UINT_PTR)modes,L"Performance mode");
@@ -573,7 +635,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int show) {
     HWND window=CreateWindowW(wc.lpszClassName,L"VayuPDF",WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN,CW_USEDEFAULT,CW_USEDEFAULT,
         960,720,nullptr,menu,instance,nullptr);
     if (!window) { FPDF_DestroyLibrary(); return 1; }
-    DragAcceptFiles(window,TRUE);
+    themeWindow(window);DragAcceptFiles(window,TRUE);
     int argc=0; auto args=CommandLineToArgvW(GetCommandLineW(),&argc);
     for(int i=1;args && i<argc;++i) open(window,args[i]);
     if(argc==1 && restoreSession) {

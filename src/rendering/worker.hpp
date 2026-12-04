@@ -2,6 +2,7 @@
 #include "../pdf/document.hpp"
 #include <array>
 #include <fpdf_text.h>
+#include <fpdf_progressive.h>
 #include <sddl.h>
 #include <type_traits>
 #include <algorithm>
@@ -30,6 +31,7 @@ struct TileRequest { int page,width,height,x,y,rotation;
 struct TilePacket {
     TileRequest request;
     int valid;
+    volatile LONG cancel;
     wchar_t query[1025];
     int count;
     struct Match {int start,length;};
@@ -47,6 +49,9 @@ public:
 inline bool validRequest(const TileRequest& q,int pages) {
     return q.page>=0 && q.page<pages && q.width>0 && q.width<=1000000 && q.height>0 && q.height<=1000000 &&
         q.x>=0 && q.x<q.width && q.y>=0 && q.y<q.height && q.rotation>=0 && q.rotation<4;
+}
+inline FPDF_BOOL shouldPause(IFSDK_PAUSE* pause) {
+    auto packet=static_cast<TilePacket*>(pause->user);return InterlockedCompareExchange(&packet->cancel,0,0)!=0;
 }
 inline int runTileWorker(HANDLE file,HANDLE section,HANDLE incoming,HANDLE outgoing) {
     Handle mappingHandle(section),in(incoming),out(outgoing);
@@ -71,7 +76,7 @@ inline int runTileWorker(HANDLE file,HANDLE section,HANDLE incoming,HANDLE outgo
                 auto text=page?FPDFText_LoadPage(page.get()):nullptr;
                 auto search=text?FPDFText_FindStart(text,reinterpret_cast<FPDF_WIDESTRING>(packet->query),q.search==2?FPDF_MATCHCASE:0,q.start):nullptr;
                 if(search) {
-                    while(packet->count<1024 && FPDFText_FindNext(search)) packet->matches[packet->count++]={FPDFText_GetSchResultIndex(search),FPDFText_GetSchCount(search)};
+                    while(packet->count<1024 && !InterlockedCompareExchange(&packet->cancel,0,0) && FPDFText_FindNext(search)) packet->matches[packet->count++]={FPDFText_GetSchResultIndex(search),FPDFText_GetSchCount(search)};
                     FPDFText_FindClose(search);
                 }
                 if(text) FPDFText_ClosePage(text);
@@ -82,7 +87,12 @@ inline int runTileWorker(HANDLE file,HANDLE section,HANDLE incoming,HANDLE outgo
                 auto bitmap=FPDFBitmap_CreateEx(w,h,FPDFBitmap_BGRx,packet->pixels,w*4);
                 if(bitmap) {
                     FPDFBitmap_FillRect(bitmap,0,0,w,h,0xffffffff);
-                    if(page) {FPDF_RenderPageBitmap(bitmap,page.get(),-q.x,-q.y,q.width,q.height,q.rotation,FPDF_ANNOT);packet->valid=1;}
+                    if(page) {
+                        IFSDK_PAUSE pause{1,shouldPause,packet};
+                        int status=FPDF_RenderPageBitmap_Start(bitmap,page.get(),-q.x,-q.y,q.width,q.height,q.rotation,FPDF_ANNOT,&pause);
+                        while(status==FPDF_RENDER_TOBECONTINUED && !shouldPause(&pause)) status=FPDF_RenderPage_Continue(page.get(),&pause);
+                        FPDF_RenderPage_Close(page.get());packet->valid=status==FPDF_RENDER_DONE;
+                    }
                     FPDFBitmap_Destroy(bitmap);
                 }
             }
@@ -138,9 +148,10 @@ public:
     }
     bool live() const {return process_.get() && WaitForSingleObject(process_.get(),0)==WAIT_TIMEOUT;}
     bool busy() const{return busy_;}
+    void cancel() {if(busy_) InterlockedExchange(&mapping_.get()->cancel,1);}
     void submit(TileRequest q) {
         if(busy_ || !live()) return;
-        request_=q;mapping_.get()->request=q;mapping_.get()->valid=0;busy_=SetEvent(in_.get())!=FALSE;
+        request_=q;InterlockedExchange(&mapping_.get()->cancel,0);mapping_.get()->request=q;mapping_.get()->valid=0;busy_=SetEvent(in_.get())!=FALSE;
     }
     void search(int page,const std::wstring& query,bool exact,int start) {
         if(busy_ || !live()) return;
